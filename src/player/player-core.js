@@ -678,6 +678,7 @@ export async function startMwgPlayer(canvas, project) {
       const arrival = globalThis.__mwgpArrival || 'load';
       globalThis.__mwgpArrival = null;
       this.showMapName(arrival);
+      if (arrival === 'transfer') setTimeout(() => { if (this.mover && !this.disposed) this.autosave(); }, 500);   // Scene_Map.onTransferEnd
       this.windows.setViewport(game.width, game.height);
       this.pictureSprites = new Map();
       this.pictureTweens = new Map();
@@ -753,10 +754,10 @@ export async function startMwgPlayer(canvas, project) {
       vehicle.mapId = Number(mapEntry.id); vehicle.x = Number(position.x); vehicle.y = Number(position.y);
       this.refreshVehicleSprites();
     }
-    // MV and MZ vehicles follow Game_Map's rules: a boat sails where the tileset's boat bit is clear, a ship likewise, an
+    // MV, MZ, 2000 and 2003 vehicles follow the tileset's rules (2000/2003 through the terrain table the converter folds into the same bits): a boat sails where the tileset's boat bit is clear, a ship likewise, an
     // airship flies anywhere and lands only on a fully passable tile with the landing bit clear. Other engines' tile flags carry
     // no such bits, so their vehicles still ignore passability.
-    usesVehiclePassability() { return /rpg-maker-m[vz]/.test(String(project.source?.engine || '')); }
+    usesVehiclePassability() { return /rpg-maker-(m[vz]|200[03])/.test(String(project.source?.engine || '')); }
     tileIdsAt(x, y) { return Array.from({ length: 4 }, (_, index) => this.tileIdAt(x, y, 3 - index)); }
     vehicleCanEnter(x, y) {
       if (x < 0 || y < 0 || x >= map.width || y >= map.height) return false;
@@ -1322,21 +1323,37 @@ export async function startMwgPlayer(canvas, project) {
       if (page.story) {
         const passages = Object.fromEntries(Object.entries(page.story.passages || {}).map(([name, body]) => [name, prepareEventCommands(body, this)]));
         const order = Array.isArray(page.story.order) ? page.story.order : Object.keys(passages);
-        this.eventQueue = this.eventQueue.then(() => { this.eventRunning = true; this.currentEvent = event; return this.runStoryLoop(passages, page.story.start || 'main', order); })
+        this.eventQueue = this.eventQueue.then(() => { this.eventRunning = true; this.currentEvent = event; this.lockEvent(event, page); return this.runStoryLoop(passages, page.story.start || 'main', order); })
           .catch(error => { if (!(error instanceof ExitEventSignal) && !(error instanceof BreakLoopSignal)) console.error('MWGP event failed', error); })
-          .finally(() => { this.eventRunning = false; this.currentEvent = null; this.refreshEventSprites(); this.refreshAutorunEvents(); });
+          .finally(() => { this.eventRunning = false; this.currentEvent = null; this.unlockEvent(event); this.refreshEventSprites(); this.refreshAutorunEvents(); });
         return this.eventQueue;
       }
       const commands = prepareEventCommands(page.commands, this);
       // The running event is tracked so Erase Event knows which event to erase;
       // like MV, the erased state lasts until the map reloads.
-      this.eventQueue = this.eventQueue.then(() => { this.eventRunning = true; this.currentEvent = event; return this.runBranch(commands); })
+      this.eventQueue = this.eventQueue.then(() => { this.eventRunning = true; this.currentEvent = event; this.lockEvent(event, page); return this.runBranch(commands); })
         // Exit Event Processing / Break Loop unwind via a thrown sentinel rather than a
         // return value, since EventRunner.run() offers no other way to stop mid-list; that
         // is expected control flow, not a failure, so only a genuine error is logged.
         .catch(error => { if (!(error instanceof ExitEventSignal) && !(error instanceof BreakLoopSignal)) console.error('MWGP event failed', error); })
-        .finally(() => { this.eventRunning = false; this.currentEvent = null; this.refreshEventSprites(); this.refreshAutorunEvents(); });
+        .finally(() => { this.eventRunning = false; this.currentEvent = null; this.unlockEvent(event); this.refreshEventSprites(); this.refreshAutorunEvents(); });
       return this.eventQueue;
+    }
+    // Game_Event.lock / unlock: an event started by Action, Player Touch or Event Touch turns toward the player for the length of
+    // its page and goes back to the direction it had (unless its page fixes the direction).
+    lockEvent(event, page) {
+      if (!event || !['action', 'touch', 'eventTouch'].includes(page?.trigger) || page.movement?.directionFix || event.lockedFacing !== undefined) return;
+      const sx = event.x - position.x, sy = event.y - position.y;
+      const facing = Math.abs(sx) > Math.abs(sy) ? (sx > 0 ? 'left' : 'right') : sy !== 0 ? (sy > 0 ? 'up' : 'down') : null;
+      if (!facing) return;
+      event.lockedFacing = event.facing || null;
+      event.facing = facing;
+      this.refreshEventSprites();
+    }
+    unlockEvent(event) {
+      if (!event || event.lockedFacing === undefined) return;
+      event.facing = event.lockedFacing || undefined;
+      delete event.lockedFacing;
     }
     async runStoryLoop(passages, start, order = Object.keys(passages)) {
       // A missing passage ends the event with a warning, matching the loud
@@ -1635,8 +1652,16 @@ export async function startMwgPlayer(canvas, project) {
     async startBattle(spec) {
       this.hideMapName();
       this.rearmEncounter();
-      if (this.hasTroopDatabase()) return this.startTroopBattle(spec, project.database || {});
-      return this.startDuelBattle(spec, project.database || {});
+      const outcome = this.hasTroopDatabase() ? await this.startTroopBattle(spec, project.database || {}) : await this.startDuelBattle(spec, project.database || {});
+      if (outcome?.outcome !== 'lose') this.autosave();   // Scene_Battle.terminate: back to the map after a win or an escape
+      return outcome;
+    }
+    // MZ's autosave (Scene_Base.executeAutosave): file 0, after a map transfer and after a battle, while the database option
+    // is on and saving is allowed.
+    autosave() {
+      if (!/rpg-maker-mz/.test(String(project.source?.engine || '')) || project.database?.system?.optAutosave !== true) return;
+      if (this.rpgExtra.system?.saveAccess === false || this.dialogue || this.eventRunning || !this.mover || this.mover.isMoving) return;
+      this.saveGame(0);
     }
     // The battle stage: the map's battle background and each enemy's battler at its troop position, drawn over the
     // map while the dialogue-driven battle runs (no animations). Missing images degrade to nothing, never an error.
@@ -3144,7 +3169,7 @@ export async function startMwgPlayer(canvas, project) {
     }
     saveGame(slot = this.lastSlot || 1) {
       const key = `slot-${slot}`;
-      this.lastSlot = slot;
+      if (slot > 0) this.lastSlot = slot;
       try {
         // Engine Game_System#saveCount: every successful save counts, and the
         // increment rides inside the save written below (Karryn's door scene
@@ -3153,7 +3178,7 @@ export async function startMwgPlayer(canvas, project) {
         this.noteEngineSave();
         this.saves.save(key, this.runtimeState({ mapId: mapEntry.id, x: this.mover.x, y: this.mover.y, facing: this.mover.facing, rpg: this.gameState.toJSON(), extra: this.rpgExtra }), { mapId: mapEntry.id, x: this.mover.x, y: this.mover.y, gold: this.rpgExtra.gold, leader: this.slotLeader() });
         console.info(`MWGP saved ${key} on map ${mapEntry.id} at (${this.mover.x}, ${this.mover.y})`);
-        this.flashTitle(`✓ Saved (file ${slot})`);
+        if (slot > 0) this.flashTitle(`✓ Saved (file ${slot})`);
       } catch (error) { console.error('MWGP save failed', error); this.flashTitle('✗ Save failed — see console (F12)'); }
     }
     // MV counts every successful save on `$gameSystem._saveCount` and events
@@ -3187,6 +3212,7 @@ export async function startMwgPlayer(canvas, project) {
     }
     slotLabel(slot, item) {
       if (!item) return `File ${slot}: —`;
+      if (slot === 0) slot = 'Autosave';
       const preview = item.meta?.preview || {};
       const where = (project.maps || []).find(map => Number(map.id) === Number(preview.mapId))?.info?.name || `Map ${preview.mapId}`;
       const who = preview.leader ? `${preview.leader.name} Lv${preview.leader.level}  ` : '';
@@ -3196,7 +3222,7 @@ export async function startMwgPlayer(canvas, project) {
     async pickSlot(present, { forSave }) {
       const slots = this.savedSlots();
       const rows = [];
-      for (let slot = 1; slot <= SLOT_COUNT; slot++) if (forSave || slots.has(slot)) rows.push({ slot, label: this.slotLabel(slot, slots.get(slot)) });
+      for (let slot = forSave ? 1 : 0; slot <= SLOT_COUNT; slot++) if (forSave || slots.has(slot)) rows.push({ slot, label: this.slotLabel(slot, slots.get(slot)) });
       if (!rows.length) { await present({ text: 'No saved games yet.' }); return null; }
       const pick = createPicker(present, project.database?.system?.terms);
       const chosen = await pick(forSave ? (project.database?.system?.terms?.messages?.saveMessage || 'Which file would you like to save to?') : (project.database?.system?.terms?.messages?.loadMessage || 'Which file would you like to load?'), rows);
@@ -3253,6 +3279,7 @@ export async function startMwgPlayer(canvas, project) {
       } catch (error) { console.error('MWGP load failed', error); this.flashTitle('✗ Load failed — see console (F12)'); return false; }
     }
     teardown() {
+      this.disposed = true;
       this.routeGeneration = (this.routeGeneration || 0) + 1;
       window.removeEventListener('keydown', this.saveKey);
       canvas?.removeEventListener('pointerdown', this.onPointerDown);

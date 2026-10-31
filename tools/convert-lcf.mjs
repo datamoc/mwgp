@@ -742,6 +742,13 @@ const titleName = str(systemChunks, 0x11);
 const partyShorts = shorts(findChunk(systemChunks, 0x16));
 const startParty = partyShorts.length ? partyShorts : [database.actors.find(a => a.id)?.id || 1];
 
+// The database terrain table: record fields 0x02 damage, 0x05 boat, 0x06 ship, 0x07 airship pass, 0x09 airship land, 0x0B bush
+// depth; flags the file leaves out take their defaults (boats and ships cannot enter, airships fly and land everywhere).
+const terrainTable = new Map(database.terrains.map(record => [record.id, {
+  damage: int(record.chunks, 0x02), boatPass: flag(record.chunks, 0x05), shipPass: flag(record.chunks, 0x06),
+  airshipLand: int(record.chunks, 0x09, 1) !== 0, bushDepth: int(record.chunks, 0x0b),
+}]));
+
 // Tilesets with passage, converted to MWGP flags indexed by atlas frame.
 const { chipsetFrameFor: frameFor } = await import('../src/player/chipset.js');
 function convertTileset(record) {
@@ -751,9 +758,19 @@ function convertTileset(record) {
   const apply = (id, byte) => {
     const frame = frameFor(id);
     if (!frame) return;
-    // RM2k passage byte: bits 0-3 passable directions, bit4 star (above),
-    // bit5 counter. MWGP flags: bits 0-3 blocked directions, 0x10 star.
-    flags[frame] = ((~byte) & 0x0f) | (byte & 0x10);
+    // RM2k passage byte: bits 0-3 passable directions, 0x10 star (above), 0x20 wall, 0x40 counter (upper layer; checked on
+    // the installed games). MWGP flags: bits 0-3 blocked directions, 0x10 star, 0x80 counter.
+    flags[frame] = ((~byte) & 0x0f) | (byte & 0x10) | (byte & 0x40 ? 0x80 : 0);
+  };
+  // Terrain of each lower chip (chunk 0x03, one u16 terrain id per chip; absent means terrain 1 everywhere) carries the
+  // damage, bush depth and vehicle rules, written as the tile flags MV uses: 0x40 bush, 0x100 damage floor, and the bits
+  // 0x200 / 0x400 / 0x800 for "boat / ship cannot enter, airship cannot land".
+  const terrainData = findChunk(record.chunks, 3)?.data;
+  const terrainFlags = chip => {
+    const id = !terrainData ? 1 : chip * 2 + 1 < terrainData.length ? terrainData[chip * 2] | (terrainData[chip * 2 + 1] << 8) : 1;
+    const terrain = terrainTable.get(id);
+    if (!terrain) return 0;
+    return (terrain.bushDepth > 0 ? 0x40 : 0) | (terrain.damage > 0 ? 0x100 : 0) | (terrain.boatPass ? 0 : 0x200) | (terrain.shipPass ? 0 : 0x400) | (terrain.airshipLand ? 0 : 0x800);
   };
   for (let i = 0; i < lowerPassage.length; i++) {
     const id = i < 3 ? i * 1000 : i < 6 ? 3000 + (i - 3) * 50 : i < 18 ? 4000 + (i - 6) * 50 : 5000 + (i - 18);
@@ -761,6 +778,8 @@ function convertTileset(record) {
     if (i < 3) for (let v = 0; v < 1000; v++) apply(id + v, lowerPassage[i]);
     else if (i < 18) for (let v = 0; v < 50; v++) apply(id + v, lowerPassage[i]);
     else apply(id, lowerPassage[i]);
+    const extra = terrainFlags(i);
+    if (extra) for (let v = 0; v < (i < 3 ? 1000 : i < 18 ? 50 : 1); v++) { const frame = frameFor(id + v); if (frame) flags[frame] = (flags[frame] || 0) | extra; }
   }
   for (let i = 0; i < upperPassage.length; i++) apply(10000 + i, upperPassage[i]);
   return {
