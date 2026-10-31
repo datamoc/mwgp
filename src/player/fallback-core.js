@@ -75,7 +75,7 @@ export class MwgPlayer {
     for (const event of this.mapEntry?.mwgEvents || []) {
       if (!event || event.x !== x || event.y !== y) continue;
       const page = this.rpg.activePage(event, this.gameState);
-      if (!page || page.trigger !== 'touch') continue;
+      if (!page || (page.trigger !== 'touch' && page.trigger !== 'eventTouch')) continue;
       this.runConvertedPage(page, event);
     }
   }

@@ -14,7 +14,7 @@
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
-import { parseDatabase, parseMapTree, parseMap, readArray, readChunks, findChunk, chunkInt, chunkString } from './lcf.mjs';
+import { parseDatabase, parseMapTree, parseMap, readArray, readBer, readChunks, findChunk, chunkInt, chunkString } from './lcf.mjs';
 import { CONVERTER_VERSION } from './converter-version.mjs';
 import { chipsetFrameFor } from '../src/player/chipset.js';
 import { buildAudioIndex } from './audio-index.mjs';
@@ -685,6 +685,49 @@ function convertCondition(p, command, context) {
   }
 }
 
+// A page's autonomous movement (chunks 0x1F type, 0x20 frequency, 0x24 animation type, 0x25 speed, 0x29 route; the values
+// were checked against the two installed games, the rules against EasyRPG Player). LCF move types: 0 fixed, 1 random,
+// 2 vertical, 3 horizontal, 4 toward the hero, 5 away, 6 custom; they become the player's types (1 random, 2 approach,
+// 3 custom, 4 vertical, 5 horizontal, 6 flee). Animation types: 0 walking, 1 continuous, 2 fixed, 3 fixed continuous,
+// 4 fixed graphic (no animation), 5 spinning.
+const MOVEMENT_TYPES = [0, 1, 4, 5, 2, 6, 3];
+function convertPageMovement(chunks, eventId) {
+  const type = MOVEMENT_TYPES[int(chunks, 0x1f)] ?? 0;
+  const animation = int(chunks, 0x24);
+  if (!type && !animation) return null;
+  const route = type === 3 ? decodePageRoute(findChunk(chunks, 0x29), eventId) : null;
+  return {
+    rules: 'rm2k', type, speed: int(chunks, 0x25, 3), frequency: int(chunks, 0x20, 2),
+    walkAnime: animation !== 4 && animation !== 5, stepAnime: animation === 1 || animation === 3,
+    directionFix: animation === 2 || animation === 3 || animation === 4, ...(animation === 5 ? { spin: true } : {}),
+    ...(route ? { route } : {}),
+  };
+}
+
+// The route chunk: 0x0C holds the command stream as BER integers (codes 32-35 carry parameters), 0x15 repeat, 0x16 skippable.
+function decodePageRoute(chunk, eventId) {
+  if (!chunk) return null;
+  const parts = subChunks(chunk);
+  const stream = findChunk(parts, 0x0c)?.data;
+  if (!stream) return null;
+  const steps = [];
+  let cursor = 0;
+  const readInt = () => { const next = readBer(stream, cursor); cursor = next.next; return next.value; };
+  const skipString = () => { const length = readInt(); cursor += length; };
+  while (cursor < stream.length) {
+    const code = readInt();
+    const step = ROUTE_STEP[code] || ROUTE_MOVE[code];
+    if (step) steps.push(step);
+    else if (ROUTE_TURN[code]) steps.push({ turn: ROUTE_TURN[code] });
+    else if (code === 23) steps.push({ wait: 0.5 });
+    else if (code === 32 || code === 33) readInt();
+    else if (code === 34) { skipString(); readInt(); }
+    else if (code === 35) { skipString(); readInt(); readInt(); readInt(); }
+  }
+  if (!steps.length) return null;
+  return { target: `event:${eventId}`, steps, repeat: int(parts, 0x15, 1) !== 0, skippable: int(parts, 0x16) !== 0 };
+}
+
 // ---- main -------------------------------------------------------------------
 const files = await readdir(source);
 const database = parseDatabase(await readFile(join(source, 'RPG_RT.ldb')));
@@ -833,11 +876,13 @@ for (const file of mapFiles) {
         : { commands: [] };
       const spriteName = str(page.chunks, 0x15);
       if (spriteName) characterNames.add(spriteName);
+      const movement = convertPageMovement(page.chunks, event.id);
       return {
-        trigger: ['action', 'touch', 'touch', 'autorun', 'parallel'][int(page.chunks, 0x21)] || 'action',
+        trigger: ['action', 'touch', 'eventTouch', 'autorun', 'parallel'][int(page.chunks, 0x21)] || 'action',
         conditions,
         commands: converted.commands,
         ...(converted.story ? { story: converted.story } : {}),
+        ...(movement ? { movement } : {}),
         through: int(page.chunks, 0x22) === 0,
         priorityType: int(page.chunks, 0x22) === 1 ? 1 : 0,
         image: spriteName ? { name: spriteName, index: int(page.chunks, 0x16), direction: [8, 6, 2, 4][int(page.chunks, 0x17, 2)] || 2, pattern: Math.min(2, int(page.chunks, 0x18, 1)) } : null,

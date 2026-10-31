@@ -248,7 +248,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       const converted = convertCommands(list, { mapId, eventId });
       const movement = convertMovement(page, mapId, eventId);
       return {
-        trigger: ['action', 'touch', 'touch', 'autorun', 'parallel'][Number(field(page, 'trigger', 0))] || 'action',
+        trigger: ['action', 'touch', 'eventTouch', 'autorun', 'parallel'][Number(field(page, 'trigger', 0))] || 'action',
         conditions: convertPageConditions(field(page, 'condition', null), mapId, eventId),
         commands: Array.isArray(converted) ? converted : [],
         ...(converted.story ? { story: converted.story } : {}),

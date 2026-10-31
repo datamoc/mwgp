@@ -1656,7 +1656,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
             { code: 354, indent: 0, parameters: [] },
             { code: 104, indent: 0, parameters: [3, 2] }, { code: 233, indent: 0, parameters: [1, 6] },
             { code: 285, indent: 0, parameters: [4, 0, 0, 1, 2] }, { code: 283, indent: 0, parameters: ['Grassland', 'Forest'] },
-            { code: 333, indent: 0, parameters: [0, 0, 4] }, { code: 334, indent: 0, parameters: [-1] }, { code: 337, indent: 0, parameters: [0, 5, false] },
+            { code: 333, indent: 0, parameters: [0, 0, 4] }, { code: 334, indent: 0, parameters: [-1] }, { code: 337, indent: 0, parameters: [0, 5, false] }, { code: 232, indent: 0, parameters: [3, 0, 1, 0, 30, 40, 120, 130, 200, 1, 12, true] }, { code: 232, indent: 0, parameters: [4, 0, 0, 1, 7, 8, 100, 100, 255, 0, 0, false] },
             { code: 282, indent: 0, parameters: [2] }, { code: 284, indent: 0, parameters: ['Sky', true, false, 2, 0] },
             { code: 340, indent: 0, parameters: [] }, { code: 342, indent: 0, parameters: [0, 0, 0, 25] },
             { code: 0, indent: 0, parameters: [] }
@@ -1713,6 +1713,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
         [existsSync(join(mzOut, 'assets', 'movies', 'intro.webm')), 'a movie named by 261 is copied to assets/movies'],
         [mzEventText.includes('"selectItem":{"variable":"3","itemType":2}') && mzEventText.includes('"rotatePicture":{"id":1,"speed":6}') && mzEventText.includes('"locationInfo":{"variable":"4","info":0,"x":1,"y":2}'), '104, 233 and 285 convert'],
         [mzEventText.includes('"changeEnemyState":{"index":0,"add":true,"state":4}') && mzEventText.includes('"enemyRecoverAll":{"index":-1}') && mzEventText.includes('"changeEnemyTp":{"index":0,"amount":25,"sign":1}') && mzEventText.includes('"abortBattle":true'), '333 is enemy state, 334 recover all, 342 enemy TP, 340 abort'],
+        [mzEventText.includes('"movePicture":{"id":3,"x":30,"y":40,"scaleX":120,"scaleY":130,"opacity":200,"blendMode":1,"duration":0.2,"wait":true}') && mzEventText.includes('"movePicture":{"id":4,"xVar":"7","yVar":"8"'), '232 reads the parameter layout of the engine: position at 4-5, blend mode 9, duration 10, wait 11, variable designation'],
         [mzEventText.includes('"changeTileset":{"id":2}'), '282 converts to changeTileset'],
         [mzEventText.includes('"changeParallax":{"name":"Sky","loopX":true,"loopY":false,"sx":2,"sy":0}'), '284 converts to changeParallax'],
         [mzEventText.includes('"variable":"42","operator":"eq","value":5'), '111 operator 0 is equal-to (MV editor order, not the VX order)'],

@@ -249,6 +249,23 @@ export async function checkMapFeatures(browser, { port }) {
       await second.context.close();
     }
 
+    // 6d. Vehicles: the player boards the boat in front of them and sails, but not onto land the boat bit blocks.
+    {
+      const { context, page, errors } = await openPlayer(browser, base, '&map=2&x=2&y=1');
+      await page.evaluate(() => { globalThis.__MWG__.currentScene.facing = 'down'; });
+      await page.keyboard.press('Enter');
+      const boarded = await until(() => page.evaluate(() => ({ vehicle: globalThis.__MWG__.currentScene.activeVehicle, y: globalThis.__MWG__.currentScene.mover.y })), current => current.vehicle === 'boat' && current.y === 2);
+      check('the player boards the boat in front of them', boarded.vehicle === 'boat' && boarded.y === 2, JSON.stringify(boarded));
+      await page.keyboard.down('ArrowRight');
+      await sleep(1500);
+      await page.keyboard.up('ArrowRight');
+      await sleep(300);
+      const sailed = await sceneState(page);
+      check('a boat stops at land its bit blocks', sailed.x === 3, `boat stopped at (${sailed.x},${sailed.y})`);
+      check('no page errors with a boat', errors.length === 0, errors.slice(0, 2).join(' | '));
+      await context.close();
+    }
+
     // 7. Weather: power 5 gives 50 falling particles, and none clears them.
     {
       const { context, page, errors } = await openPlayer(browser, base);

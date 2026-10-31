@@ -257,7 +257,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
       if (page.image?.characterName) characterNames.add(page.image.characterName);
       const movement = convertMovement(page, mapId, event.id);
       return {
-        trigger: ['action', 'touch', 'touch', 'autorun', 'parallel'][page.trigger] || 'action',
+        trigger: ['action', 'touch', 'eventTouch', 'autorun', 'parallel'][page.trigger] || 'action',
         conditions: convertConditions(page.conditions, mapId, event.id),
         commands: Array.isArray(converted) ? converted : [],
         ...(converted.story ? { story: converted.story } : {}),
@@ -701,18 +701,22 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     if (command.code === 231) {
       const p = command.parameters || [];
       if (p[1]) pictureNames.add(p[1]);
-      return p[1] ? [{ picture: { id: Number(p[0]), name: p[1], origin: Number(p[2] || 0), x: Number(p[4] || 0), y: Number(p[5] || 0), scaleX: Number(p[6] ?? 100), scaleY: Number(p[7] ?? 100), opacity: Number(p[8] ?? 255) } }] : [];
+      // p[3] is the designation (0 direct, 1 variables: x and y then name the variables read when the command runs).
+      const at = Number(p[3] || 0) === 1 ? { xVar: String(p[4] ?? 0), yVar: String(p[5] ?? 0) } : { x: Number(p[4] || 0), y: Number(p[5] || 0) };
+      return p[1] ? [{ picture: { id: Number(p[0]), name: p[1], origin: Number(p[2] || 0), ...at, scaleX: Number(p[6] ?? 100), scaleY: Number(p[7] ?? 100), opacity: Number(p[8] ?? 255), ...(Number(p[9]) > 0 ? { blendMode: Number(p[9]) } : {}) } }] : [];
     }
     if (command.code === 235) return [{ erasePicture: Number(command.parameters?.[0] || 0) }];
     // MV interpolates the move/tint over duration frames; the player owns that
     // tween (see scene.updatePictures), so the target state travels with the command.
     if (command.code === 232) {
       const p = command.parameters || [];
+      // Game_Interpreter.command232 (MV and MZ): [id, -, origin, designation, x, y, scaleX, scaleY, opacity, blend mode, duration, wait].
+      const at = Number(p[3] || 0) === 1 ? { xVar: String(p[4] ?? 0), yVar: String(p[5] ?? 0) } : { x: Number(p[4] || 0), y: Number(p[5] || 0) };
       return [{
         movePicture: {
-          id: Number(p[0]), x: Number(p[2] || 0), y: Number(p[3] || 0),
-          scaleX: Number(p[4] ?? 100), scaleY: Number(p[5] ?? 100), opacity: Number(p[6] ?? 255),
-          duration: Number(p[8] || 0) / 60, wait: p[9] === true
+          id: Number(p[0]), ...at,
+          scaleX: Number(p[6] ?? 100), scaleY: Number(p[7] ?? 100), opacity: Number(p[8] ?? 255), blendMode: Number(p[9] || 0),
+          duration: Number(p[10] || 0) / 60, wait: p[11] === true
         }
       }];
     }

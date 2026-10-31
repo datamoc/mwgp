@@ -2,7 +2,7 @@
 import { AudioManager } from './audio-manager.js';
 import { assetUrl, loadAssetUrl } from './asset-url.js';
 import { createBattleEngine } from './battle-engine.js';
-import { chooseDirections, DEFAULT_FREQUENCY, DEFAULT_SPEED, DIRECTION_STEPS, moveInterval, stopFrames } from './event-movement.js';
+import { chooseDirections, chooseRm2kDirections, DEFAULT_FREQUENCY, DEFAULT_SPEED, DIRECTION_STEPS, moveFrames, moveInterval, rm2kInterval, rm2kMoveFrames, rm2kStopFrames, stopFrames } from './event-movement.js';
 import { canEncounter, encounterProgress, encounterStepCount, followerStep, isDashing, moveSpeedFor, pickTroop } from './map-rules.js';
 import { WeatherLayer } from './weather.js';
 import { createMapEngine } from './map-engine.js';
@@ -16,10 +16,13 @@ import { stagePositions } from './formation.js';
 
 // Event page triggers the scene can never fire (an editor typo or a hand-edited manifest): like every
 // unknown vocabulary entry it warns loudly once per page instead of dropping the page in silence.
-const KNOWN_TRIGGERS = new Set(['action', 'touch', 'autorun', 'parallel']);
+const KNOWN_TRIGGERS = new Set(['action', 'touch', 'eventTouch', 'autorun', 'parallel']);
 // Cells per frame of a walking character (a dash doubles it, see map-rules.js).
 const PLAYER_MOVE_SPEED = 6;
 // Tileset flag bits shared by the map rules (bush 0x40 is read in the encounter code).
+const PICTURE_BLEND_MODES = ['normal', 'add', 'multiply', 'screen'];
+const TILE_FLAG_LADDER = 0x20;
+const VEHICLE_BOAT_BIT = 0x200, VEHICLE_SHIP_BIT = 0x400, VEHICLE_AIRSHIP_BIT = 0x800;
 const TILE_FLAG_COUNTER = 0x80;
 const TILE_FLAG_DAMAGE_FLOOR = 0x100;
 
@@ -644,7 +647,7 @@ export async function startMwgPlayer(canvas, project) {
       this.routeThrough = new Map();
       this.routeOptions = new Map();
       this.restoreRuntimeState(this.pendingRuntimeState);
-      if (this.activeVehicle) { this.routeThrough.set("player", true); }
+      if (this.activeVehicle && !this.usesVehiclePassability()) { this.routeThrough.set("player", true); }
       this.pendingRuntimeState = null;
       this.eventRunning = false;
       this.parallelTimer = 0;
@@ -750,9 +753,34 @@ export async function startMwgPlayer(canvas, project) {
       vehicle.mapId = Number(mapEntry.id); vehicle.x = Number(position.x); vehicle.y = Number(position.y);
       this.refreshVehicleSprites();
     }
+    // MV and MZ vehicles follow Game_Map's rules: a boat sails where the tileset's boat bit is clear, a ship likewise, an
+    // airship flies anywhere and lands only on a fully passable tile with the landing bit clear. Other engines' tile flags carry
+    // no such bits, so their vehicles still ignore passability.
+    usesVehiclePassability() { return /rpg-maker-m[vz]/.test(String(project.source?.engine || '')); }
+    tileIdsAt(x, y) { return Array.from({ length: 4 }, (_, index) => this.tileIdAt(x, y, 3 - index)); }
+    vehicleCanEnter(x, y) {
+      if (x < 0 || y < 0 || x >= map.width || y >= map.height) return false;
+      if (this.activeVehicle === 'airship') return true;
+      return passageAllowsStep(this.tileIdsAt(x, y), tilesetFlags, this.activeVehicle === 'boat' ? VEHICLE_BOAT_BIT : VEHICLE_SHIP_BIT) && this.eventAllowsStep(x, y);
+    }
+    // Whether the active vehicle can be left where it is (Game_Vehicle.isLandOk).
+    vehicleLandOk() {
+      const { x, y } = position;
+      if (this.activeVehicle === 'airship') return passageAllowsStep(this.tileIdsAt(x, y), tilesetFlags, VEHICLE_AIRSHIP_BIT) && passageAllowsStep(this.tileIdsAt(x, y), tilesetFlags, 0x0f);
+      const [dx, dy] = DIRECTION_STEPS[this.facing] || [0, 1];
+      const vehicle = this.activeVehicle;
+      this.activeVehicle = null;
+      const ok = this.canStep(x + dx, y + dy, dx, dy);
+      this.activeVehicle = vehicle;
+      return ok;
+    }
     tryVehicleAction() {
       if (this.activeVehicle) {
+        if (this.usesVehiclePassability() && !this.vehicleLandOk()) return true;
+        const walkOff = this.usesVehiclePassability() && this.activeVehicle !== 'airship' ? DIRECTION_STEPS[this.facing] : null;
+        if (this.vehicleMusic) { this.vehicleMusic = false; this.resumeBgm(); }   // Game_System.replayWalkingBgm
         this.activeVehicle = null; this.rpgExtra.activeVehicle = null;
+        if (walkOff) this.stepPlayer(walkOff[0], walkOff[1], this.facing);
         this.routeThrough.delete("player");
         this.player.alpha = 1;
         this.refreshVehicleSprites();
@@ -762,7 +790,10 @@ export async function startMwgPlayer(canvas, project) {
       const name = this.vehicleAt(x, y);
       if (!name) return false;
       this.activeVehicle = name; this.rpgExtra.activeVehicle = name;
-      this.routeThrough.set("player", true);
+      if (!this.usesVehiclePassability()) this.routeThrough.set("player", true);
+      else { const [dx, dy] = DIRECTION_STEPS[this.facing]; this.stepPlayer(dx, dy, this.facing); }   // boarding moves onto the vehicle's cell
+      const track = project.audio?.system?.vehicles?.[name];   // Game_Vehicle.getOn: save the walking music, play the vehicle's
+      if (track?.name) { this.saveBgm(); this.playBgm(track); this.vehicleMusic = true; }
       this.player.alpha = 0.45;
       return true;
     }
@@ -846,6 +877,7 @@ export async function startMwgPlayer(canvas, project) {
       this.updateCameraPan(dt);
       this.updateRoutes(dt);
       this.updateSelfMovement(dt);
+      this.updateEventAnimation(dt);
       this.updatePreload(dt);
       if (nativeAutotilesReady) {
         this.autotileElapsed += dt;
@@ -884,7 +916,7 @@ export async function startMwgPlayer(canvas, project) {
       this.cooldown -= dt;
       this.renderPosition = { x: this.player.x / tileSize, y: this.player.y / tileSize };
       this.updateCamera();
-      if (this.pendingStep && !this.mover.isMoving) { const [x, y] = this.pendingStep; position.x = x; position.y = y; this.pendingStep = null; this.rpgExtra.steps = (this.rpgExtra.steps || 0) + 1; this.syncActiveVehicle(); this.applyFloorDamage(x, y); if (!this.runEventAt(x, y, 'touch')) this.countEncounterStep(x, y); }
+      if (this.pendingStep && !this.mover.isMoving) { const [x, y] = this.pendingStep; position.x = x; position.y = y; this.pendingStep = null; this.rpgExtra.steps = (this.rpgExtra.steps || 0) + 1; this.syncActiveVehicle(); this.applyFloorDamage(x, y); this.faceUpOnLadder(x, y); if (!this.runEventAt(x, y, 'touch')) this.countEncounterStep(x, y); }
       if (!this.mover.isMoving) this.maybeStartEncounter();
       if (this.mover.isMoving) return;
       if (this.cooldown <= 0 && !this.gathering) {
@@ -1186,6 +1218,12 @@ export async function startMwgPlayer(canvas, project) {
       const [dx, dy] = [x - position.x, y - position.y];
       return this.runEventAt(x + dx, y + dy, 'action');
     }
+    // Game_CharacterBase.increaseSteps: a step that lands on a ladder tile turns the character to face up.
+    faceUpOnLadder(x, y) {
+      if (!this.tileFlagAt(x, y, TILE_FLAG_LADDER, [0, 1, 2, 3])) return;
+      this.facing = 'up';
+      if (this.mover) this.mover.facing = 'up';
+    }
     // Game_Party.onPlayerWalk / Game_Actor.executeFloorDamage: each step on a damage floor costs every fighting member
     // 10 HP (never the last one unless the database's "floor death" option is on) and flashes the screen red.
     applyFloorDamage(x, y) {
@@ -1204,6 +1242,7 @@ export async function startMwgPlayer(canvas, project) {
     canStep(x, y, dx, dy) {
       if (x < 0 || y < 0 || x >= map.width || y >= map.height) return false;
       if (this.routeThrough.get('player') === true) return true;
+      if (this.activeVehicle && this.usesVehiclePassability()) return this.vehicleCanEnter(x, y);
       return this.tilesAllowStep(x, y, dx, dy) && this.eventAllowsStep(x, y);
     }
     // The map's own passability of entering (x, y) with the step (dx, dy); characters are not looked at.
@@ -1233,9 +1272,18 @@ export async function startMwgPlayer(canvas, project) {
       const event = mapEntry?.mwgEvents?.find(candidate => candidate.x === x && candidate.y === y);
       if (!event || this.erasedEvents.has(event.id)) return false;
       const page = mwg.Rpg.activePage(event, this.gameState);
-      if (!page || page.trigger !== trigger || (!page.commands?.length && !page.story)) return false;
+      // Game_Player.startMapEvent(x, y, [1, 2]): walking into an event starts both its Player Touch and Event Touch pages.
+      const matches = page && (page.trigger === trigger || (trigger === 'touch' && page.trigger === 'eventTouch'));
+      if (!matches || (!page.commands?.length && !page.story)) return false;
       this.runPage(page, event);
       return true;
+    }
+    // Game_Event.checkEventTriggerTouch: an Event Touch page starts when its event moves onto the player's cell.
+    checkEventTouch(event) {
+      if (event.x !== position.x || event.y !== position.y || this.eventRunning || this.dialogue || this.erasedEvents.has(event.id)) return;
+      const page = mwg.Rpg.activePage(event, this.gameState);
+      if (page?.trigger !== 'eventTouch' || (page.priorityType ?? 1) !== 1 || (!page.commands?.length && !page.story)) return;
+      this.runPage(page, event);
     }
     runAutorunEvents() {
       for (const event of mapEntry?.mwgEvents || []) {
@@ -1953,7 +2001,15 @@ export async function startMwgPlayer(canvas, project) {
         if (!movement || !movement.type) { this.selfMovement.delete(event.id); continue; }
         if (movement.type === 3) {
           const page = mwg.Rpg.activePage(event, this.gameState);
-          if (movement.route && this.customRoutes.get(event.id) !== page) { this.customRoutes.set(event.id, page); this.startMoveRoute({ ...movement.route, target: key }); }
+          if (movement.route && this.customRoutes.get(event.id) !== page) {
+            this.customRoutes.set(event.id, page);
+            const steps = movement.route.steps;
+            // A route made only of turns takes no time: looping it would spin, so the first fixed direction is applied once.
+            if (steps.every(step => step.turn)) {
+              const facing = steps.map(step => step.turn).find(direction => DIRECTION_STEPS[direction]);
+              if (facing && !movement.directionFix) { event.facing = facing; moved = true; }
+            } else this.startMoveRoute({ ...movement.route, target: key });
+          }
           continue;
         }
         if (this.activeRoutes.size && [...this.activeRoutes].some(route => route.key === key)) continue;
@@ -1961,15 +2017,48 @@ export async function startMwgPlayer(canvas, project) {
         if (wait > 0) { this.selfMovement.set(event.id, wait); continue; }
         const options = this.routeOptions.get(key) || {};
         const speed = Number(options.speed ?? movement.speed ?? DEFAULT_SPEED), frequency = Number(options.frequency ?? movement.frequency ?? DEFAULT_FREQUENCY);
-        const directions = chooseDirections({ type: movement.type, event, player: position, facing: event.facing || 'down' });
         const page = mwg.Rpg.activePage(event, this.gameState);
+        const rm2k = movement.rules === 'rm2k';
+        const inSight = Math.abs(event.x - position.x) <= 12 && Math.abs(event.y - position.y) <= 9;
+        const directions = rm2k
+          ? chooseRm2kDirections({ type: movement.type, event, player: position, facing: event.facing || 'down', inSight })
+          : chooseDirections({ type: movement.type, event, player: position, facing: event.facing || 'down' });
         const step = directions.map(direction => [direction, ...DIRECTION_STEPS[direction]]).find(([, dx, dy]) => this.eventCanStepTo(event, page, dx, dy));
-        if (!step) { this.selfMovement.set(event.id, directions.length ? 0.05 : stopFrames(frequency) / 60); continue; }
+        if (!step) { this.selfMovement.set(event.id, directions.length ? 0.05 : Math.max(0.05, (rm2k ? rm2kStopFrames(frequency) : stopFrames(frequency)) / 60)); continue; }
         const [direction, dx, dy] = step;
-        event.x += dx; event.y += dy; if (!movement.directionFix) event.facing = direction; moved = true;
-        this.selfMovement.set(event.id, moveInterval(speed, frequency));
+        event.x += dx; event.y += dy; if (!movement.directionFix) event.facing = this.tileFlagAt(event.x, event.y, TILE_FLAG_LADDER, [0, 1, 2, 3]) ? 'up' : direction; moved = true; this.eventWalkUntil ||= new Map(); this.eventWalkUntil.set(event.id, performance.now() / 1000 + (rm2k ? rm2kMoveFrames(speed) : moveFrames(speed)) / 60); this.checkEventTouch(event);
+        this.selfMovement.set(event.id, rm2k ? rm2kInterval(speed, frequency, { random: movement.type === 1 }) : moveInterval(speed, frequency));
       }
       if (moved) this.refreshEventSprites();
+    }
+    // Game_CharacterBase.updateAnimation: an event cycles its walking pattern 0-1-2-1 while it moves (walking animation on) and
+    // all the time when the page has "stepping animation"; one pattern lasts (9 - speed) * 3 frames. Otherwise it keeps the
+    // pattern its page shows.
+    updateEventAnimation(dt) {
+      this.eventWalkUntil ||= new Map();
+      this.eventAnimClock = (this.eventAnimClock || 0) + dt;
+      const now = performance.now() / 1000;
+      for (const entry of this.eventSprites || []) {
+        const { event, sprite } = entry;
+        const page = mwg.Rpg.activePage(event, this.gameState);
+        const movement = page?.movement;
+        const image = event.routeImage || page?.image;
+        const sheet = image && eventSheets.get(image.name), geom = image && eventGeoms.get(image.name);
+        if (!sheet || !geom) continue;
+        const options = this.routeOptions.get(`event:${event.id}`) || {};
+        const walking = (options.walkAnimation ?? movement?.walkAnime) !== false && (this.eventWalkUntil.get(event.id) || 0) > now;
+        const animated = (options.stepAnimation ?? movement?.stepAnime) === true || walking;
+        let pattern = image.pattern;
+        if (animated) {
+          const speed = Number(options.speed ?? movement?.speed ?? DEFAULT_SPEED);
+          const wait = (9 - Math.min(6, Math.max(1, speed))) * 3 / 60;
+          pattern = [0, 1, 2, 1][Math.floor(this.eventAnimClock / wait) % 4];
+        }
+        if (entry.pattern === pattern) continue;
+        entry.pattern = pattern;
+        const direction = event.facing ? ({ down: 2, left: 4, right: 6, up: 8 }[event.facing] || image.direction) : image.direction;
+        sprite.texture = sheet.get(safeCharacterCell(sheet, characterCellIndex(geom, image.index, direction, pattern), image.name));
+      }
     }
     // Whether an autonomous step of this event fits: inside the map, passable (unless the page is Through), clear of the
     // player and of other solid events.
@@ -2000,7 +2089,7 @@ export async function startMwgPlayer(canvas, project) {
           const changed = event.x !== mover.x || event.y !== mover.y || (!fixed && event.facing !== mover.facing);
           event.x = mover.x; event.y = mover.y;
           if (!fixed) event.facing = mover.facing;
-          if (changed) this.refreshEventSprites();
+          if (changed) { this.eventWalkUntil ||= new Map(); this.eventWalkUntil.set(event.id, performance.now() / 1000 + 0.3); this.refreshEventSprites(); this.checkEventTouch(event); }
         }
         if (runner.done && !mover.isMoving) { this.activeRoutes.delete(route); route.resolve(); }
       }
@@ -2050,6 +2139,7 @@ export async function startMwgPlayer(canvas, project) {
       sprite.x = picture.x; sprite.y = picture.y;
       sprite.scale.set(picture.scaleX / 100, picture.scaleY / 100);
       sprite.alpha = picture.opacity / 255;
+      sprite.blendMode = PICTURE_BLEND_MODES[picture.blendMode || 0] || 'normal';   // Game_Picture.blendMode: 0 normal, 1 additive, 2 multiply, 3 screen
       this.pictureLayer.addChild(sprite);
       this.pictureSprites.set(picture.id, sprite);
     }
@@ -2081,6 +2171,7 @@ export async function startMwgPlayer(canvas, project) {
     }
     movePicture(command) {
       const sprite = this.pictureSprites.get(command.id);
+      if (sprite && command.blendMode !== undefined) sprite.blendMode = PICTURE_BLEND_MODES[command.blendMode] || 'normal';
       const target = {
         ...this.pictureVisual(sprite || { x: 0, y: 0, scale: { x: 1, y: 1 }, alpha: 1, tint: 0xffffff }),
         x: command.x, y: command.y, scaleX: command.scaleX, scaleY: command.scaleY, opacity: command.opacity

@@ -20,7 +20,8 @@ const actionEvent = (id, x, y, text, { moveType = 0, moveSpeed = 3, moveFrequenc
   }],
 });
 
-// `tiles` puts tile ids on the lowest layer: [x, y, tileId]. The tileset below gives tile 5 the damage-floor flag and tile 6 the counter flag.
+// `tiles` puts tile ids on the lowest layer: [x, y, tileId]. The tileset below gives tile 5 the damage-floor flag, tile 6 the
+// counter flag and tile 8 land that boats and ships cannot enter; a boat waits at (2, 2) on the corridor.
 const map = ({ id, name, displayName, disableDashing = false, encounters = false, events = [], tiles = [] }) => ({
   id, displayName, disableDashing, encounterStep: 30, encounterList: encounters ? [{ troopId: 1, weight: 10, regionSet: [] }] : [],
   width: 8, height: 8, tilesetId: 1, autoplayBgm: false, autoplayBgs: false, scrollType: 0, specifyBattleback: false,
@@ -38,6 +39,7 @@ export function writeSyntheticMvProject(dir) {
   writeFileSync(join(dir, 'index.html'), '<!doctype html><html><body></body></html>');
   writeFileSync(join(dir, 'js', 'plugins.js'), 'var $plugins = [];');
   write('System.json', {
+    boat: { characterName: '', characterIndex: 0, startMapId: 2, startX: 2, startY: 2, bgm: { name: '', volume: 90, pitch: 100, pan: 0 } },
     gameTitle: 'Synthetic Test Game', currencyUnit: 'G', startMapId: 1, startX: 2, startY: 2, partyMembers: [1, 2, 3],
     advanced: { gameId: 1, screenWidth: 816, screenHeight: 624, uiAreaWidth: 816, uiAreaHeight: 624, mainFontFilename: 'mplus-1m-regular.ttf', fontSize: 28 },
     optFollowers: true, optTransparent: false, elements: [], skillTypes: [], weaponTypes: [], armorTypes: [], equipTypes: [],
@@ -54,8 +56,8 @@ export function writeSyntheticMvProject(dir) {
   write('Enemies.json', [null, { id: 1, name: 'Slime', battlerName: '', battlerHue: 0, params: [50, 0, 10, 10, 10, 10, 10, 10], exp: 10, gold: 5, dropItems: [], actions: [{ conditionParam1: 0, conditionParam2: 0, conditionType: 0, rating: 5, skillId: 1 }], traits: [], note: '' }]);
   write('Troops.json', [null, { id: 1, name: 'Slimes', members: [{ enemyId: 1, x: 400, y: 300, hidden: false }], pages: [], span: 0 }]);
   write('MapInfos.json', [null, { id: 1, name: 'Room', order: 1, parentId: 0, expanded: false }, { id: 2, name: 'Corridor', order: 2, parentId: 0, expanded: false }]);
-  write('Tilesets.json', [null, { id: 1, name: 'Synthetic', mode: 0, tilesetNames: ['', '', '', '', '', '', '', '', ''], flags: [0, 0, 0, 0, 0, 0x100, 0x80], note: '' }]);
+  write('Tilesets.json', [null, { id: 1, name: 'Synthetic', mode: 0, tilesetNames: ['', '', '', '', '', '', '', '', ''], flags: [0, 0, 0, 0, 0, 0x100, 0x80, 0, 0x600], note: '' }]);
   write('Map001.json', map({ id: 1, name: 'Room', displayName: 'Test Room', encounters: true, events: [actionEvent(1, 4, 2, 'Hello from the sign.'), actionEvent(2, 6, 4, 'Across the counter.')], tiles: [[1, 5, 5], [6, 3, 6]] }));
-  write('Map002.json', map({ id: 2, name: 'Corridor', displayName: 'Second Room', disableDashing: true, events: [actionEvent(1, 6, 6, 'A wanderer.', { moveType: 1, moveSpeed: 5, moveFrequency: 5 })] }));
+  write('Map002.json', map({ id: 2, name: 'Corridor', displayName: 'Second Room', disableDashing: true, events: [actionEvent(1, 6, 6, 'A wanderer.', { moveType: 1, moveSpeed: 5, moveFrequency: 5 })], tiles: [[4, 2, 8]] }));
   return dir;
 }
