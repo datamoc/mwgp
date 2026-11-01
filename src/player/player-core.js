@@ -2,6 +2,12 @@
 import { AudioManager } from './audio-manager.js';
 import { assetUrl } from './asset-url.js';
 import { autotileDrawOps, autotileSource, buildAutotileSheet } from './autotile.js';
+import { installMethods, formatTimer, SLOT_COUNT } from './scene-support.js';
+import { gaugePalette, readWindowPalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern } from './battle-look.js';
+import { pictureMethods } from './scene-pictures.js';
+import { maniacMethods } from './scene-maniac.js';
+import { battleMethods } from './scene-battle.js';
+import { effectMethods } from './scene-effects.js';
 import { characterCellIndex, characterDepth, characterGeometry, characterPixelSize, directionBit, passageAllowsStep } from './geometry.js';
 import { childBlocks, collectActorImageNames, collectAnimationSheetNames, collectMeNames, collectMusicNames, collectPictureNames, collectPortraitNames, collectRouteImageNames, collectSoundNames, collectVehicleImageNames } from './asset-names.js';
 import { createBattleEngine } from './battle-engine.js';
@@ -41,12 +47,6 @@ const VEHICLE_BOAT_BIT = 0x200, VEHICLE_SHIP_BIT = 0x400, VEHICLE_AIRSHIP_BIT = 
 const TILE_FLAG_COUNTER = 0x80;
 const TILE_FLAG_DAMAGE_FLOOR = 0x100;
 
-// Sprite_Timer's text: minutes unpadded, seconds zero-padded (the engine
-// floors the remaining time to whole seconds). Pure so tests can pin it.
-export function formatTimer(seconds) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
-}
 const warnedTriggers = new Set();
 export function checkPageTriggers(mapEntry) {
   for (const event of mapEntry?.mwgEvents || [])
@@ -56,79 +56,6 @@ export function checkPageTriggers(mapEntry) {
       warnedTriggers.add(key);
       console.warn(`MWGP map ${mapEntry.id} event ${event.id} page ${index} has trigger '${page.trigger}' (unknown: action/touch/autorun/parallel); this page never fires`);
     });
-}
-
-export 
-// ---- MV's window colours and gauges ------------------------------------------------------------------------------
-// Game text colours are pixels of Window.png: colour n sits at (96 + n % 8 * 12 + 6, 144 + floor(n / 8) * 12 + 6). The gauges use
-// 19 (back), 20/21 (HP), 22/23 (MP) and 28/29 (TP), the text 0 (normal), 17 (crisis) and 18 (knockout). The defaults are the
-// engine's stock Window.png values, used until (or unless) the game's own file is read.
-const STOCK_PALETTE = { text: 0xffffff, crisis: 0xffff40, knockout: 0xff2020, gaugeBack: 0x202040, hp: [0xe08040, 0xf0c040], mp: [0x40c0f0, 0x80e0ff], tp: [0x40c040, 0x80e080] };
-let windowPalette = STOCK_PALETTE;
-export const gaugePalette = () => windowPalette;
-
-function readWindowPalette(bitmap) {
-  const canvas = document.createElement('canvas');
-  canvas.width = bitmap.width; canvas.height = bitmap.height;
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  context.drawImage(bitmap, 0, 0);
-  const colour = index => {
-    const x = 96 + (index % 8) * 12 + 6, y = 144 + Math.floor(index / 8) * 12 + 6;
-    if (x >= bitmap.width || y >= bitmap.height) return null;
-    const [r, g, b, a] = context.getImageData(x, y, 1, 1).data;
-    return a ? (r << 16) | (g << 8) | b : null;
-  };
-  const pick = (index, fallback) => colour(index) ?? fallback;
-  windowPalette = {
-    text: pick(0, STOCK_PALETTE.text), crisis: pick(17, STOCK_PALETTE.crisis), knockout: pick(18, STOCK_PALETTE.knockout), gaugeBack: pick(19, STOCK_PALETTE.gaugeBack),
-    hp: [pick(20, STOCK_PALETTE.hp[0]), pick(21, STOCK_PALETTE.hp[1])], mp: [pick(22, STOCK_PALETTE.mp[0]), pick(23, STOCK_PALETTE.mp[1])], tp: [pick(28, STOCK_PALETTE.tp[0]), pick(29, STOCK_PALETTE.tp[1])]
-  };
-}
-
-// The actor sprite motions of Sprite_Actor (sv_actors.png: 9 columns x 6 rows, three patterns per motion; motion `index` sits at
-// column floor(index / 6) * 3 + pattern, row index % 6). Looping motions run 0,1,2,1; the others 0,1,2 and then return to the idle pose.
-export const SV_MOTIONS = {
-  walk: { index: 0, loop: true }, wait: { index: 1, loop: true }, chant: { index: 2, loop: true }, guard: { index: 3, loop: true },
-  damage: { index: 4, loop: false }, evade: { index: 5, loop: false }, thrust: { index: 6, loop: false }, swing: { index: 7, loop: false },
-  missile: { index: 8, loop: false }, skill: { index: 9, loop: false }, spell: { index: 10, loop: false }, item: { index: 11, loop: false },
-  escape: { index: 12, loop: true }, victory: { index: 13, loop: true }, dying: { index: 14, loop: true }, abnormal: { index: 15, loop: true },
-  sleep: { index: 16, loop: true }, dead: { index: 17, loop: true }
-};
-const SV_PATTERN_SECONDS = 12 / 60;   // Sprite_Actor.motionSpeed: 12 frames per pattern
-// Index into the sheet's row-major cell grid for a motion's pattern.
-export function svCell(motion, pattern) {
-  const def = SV_MOTIONS[motion] || SV_MOTIONS.wait;
-  return (def.index % 6) * 9 + Math.floor(def.index / 6) * 3 + pattern;
-}
-// The pattern shown `elapsed` seconds into a motion, and whether a non-looping motion has finished.
-export function svPattern(motion, elapsed) {
-  const def = SV_MOTIONS[motion] || SV_MOTIONS.wait;
-  const step = Math.floor(elapsed / SV_PATTERN_SECONDS);
-  if (def.loop) return { pattern: [0, 1, 2, 1][step % 4], done: false };
-  return { pattern: Math.min(2, step), done: step >= 3 };
-}
-// Sprite_Actor.refreshMotion for a battler that is not acting: state motion (dead/sleep), guard, abnormal state, dying, else wait.
-export function svIdleMotion(actor, database) {
-  const states = (actor.states || []).map(entry => database?.states?.[entry.id]).filter(Boolean).sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
-  const stateMotion = actor.dead ? 3 : Number(states[0]?.motion || 0);
-  if (stateMotion === 3) return 'dead';
-  if (stateMotion === 2) return 'sleep';
-  if (actor.isGuarding) return 'guard';
-  if (stateMotion === 1) return 'abnormal';
-  if (actor.isDying) return 'dying';
-  return 'wait';
-}
-// The motion of an action (Game_Actor.performAction): the weapon's attack motion for the attack skill, spell for magic skills,
-// skill for other skills, item for items.
-export function svActionMotion(actor, item, isItem, database) {
-  if (isItem) return 'item';
-  const system = database?.system || {};
-  if (item && item === database?.skills?.[Number(system.battleIds?.attackSkill ?? 1)]) {
-    const weapon = actor.equipItems?.()[0];
-    const motion = system.attackMotions?.[Number(weapon?.wtypeId || 0)];
-    return motion ? ['thrust', 'swing', 'missile'][Number(motion.type)] || 'swing' : 'swing';
-  }
-  return (system.magicSkills || []).includes(Number(item?.stypeId)) ? 'spell' : 'skill';
 }
 
 // The game's own font (manifest display.font, copied by the converter): loaded as GameFont and made the window theme's font at
@@ -296,17 +223,7 @@ async function loadRubyImages(project) {
   await Promise.all(Array.from({ length: 16 }, worker));
 }
 
-const SLOT_COUNT = 5;
-// The browser key codes (KeyboardEvent.code) behind a Windows virtual-key code, for the keys a game plausibly reads.
-function virtualKeyCodes(vk) {
-  if (vk >= 65 && vk <= 90) return [`Key${String.fromCharCode(vk)}`];
-  if (vk >= 48 && vk <= 57) return [`Digit${vk - 48}`];
-  if (vk >= 96 && vk <= 105) return [`Numpad${vk - 96}`];
-  if (vk >= 112 && vk <= 123) return [`F${vk - 111}`];
-  return ({ 8: ['Backspace'], 9: ['Tab'], 13: ['Enter', 'NumpadEnter'], 16: ['ShiftLeft', 'ShiftRight'], 17: ['ControlLeft', 'ControlRight'], 18: ['AltLeft', 'AltRight'], 27: ['Escape'], 32: ['Space'], 33: ['PageUp'], 34: ['PageDown'], 35: ['End'], 36: ['Home'], 37: ['ArrowLeft'], 38: ['ArrowUp'], 39: ['ArrowRight'], 40: ['ArrowDown'], 45: ['Insert'], 46: ['Delete'] })[vk] || [];
-}
-
-export { autotileDrawOps, autotileSource, characterCellIndex, characterDepth, characterGeometry, characterPixelSize, passageAllowsStep };
+export { formatTimer, gaugePalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern, autotileDrawOps, autotileSource, characterCellIndex, characterDepth, characterGeometry, characterPixelSize, passageAllowsStep };
 
 export async function startMwgPlayer(canvas, project) {
   await loadPluginFiles(project);
@@ -1174,15 +1091,6 @@ export async function startMwgPlayer(canvas, project) {
       this.updateCamera();
       if (Math.abs(zoom.target - 1) < 1e-6 && Math.abs(zoom.current - 1) < 1e-6 && zoom.left <= 0) { this.maniacZoom = null; this.zoomShift = { x: 0, y: 0 }; }
     }
-    updateCameraPan(dt) {
-      const tween = this.panTween;
-      if (!tween) return;
-      tween.elapsed += dt;
-      const t = tween.duration > 0 ? Math.min(1, tween.elapsed / tween.duration) : 1;
-      this.cameraPan.x = tween.from.x + (tween.to.x - tween.from.x) * t;
-      this.cameraPan.y = tween.from.y + (tween.to.y - tween.from.y) * t;
-      if (t >= 1) { this.panTween = null; tween.resolve?.(); }
-    }
     resize(width, height) { this.weatherLayer?.resize(width, height); this.camera?.setViewport(width, height); this.windows.setViewport(width, height); this.screenEffects?.setViewport(width, height); this.updateCamera(); }
     // Game_Followers: the party's second to fourth members walk behind the leader. Each follower takes the cell its
     // predecessor vacated on the same step, so the line follows the leader cell by cell (followerStep, map-rules.js).
@@ -1683,23 +1591,6 @@ export async function startMwgPlayer(canvas, project) {
       if (settings.kind === 'panorama') { this.panorama = visual; if (this.stage.addChildAt) this.stage.addChildAt(visual, 0); else this.stage.addChild(visual); }
       else { visual.alpha = Math.max(0, Math.min(1, Number(settings.opacity ?? 0) / 255)); this.fog = visual; this.applyFogTone(); if (this.stage.addChildAt) this.stage.addChildAt(visual, 2); else this.stage.addChild(visual); }
     }
-    // XP 205 Change Fog Color Tone, approximated as a multiply tint: interpolated over the command's
-    // duration. Brightening (positive channel offsets) and the gray (desaturation) still cannot show.
-    updateFogTone(dt) {
-      if (!this.fogToneTarget || !(this.fogToneDuration > 0)) return;
-      this.fogToneElapsed = Math.min(this.fogToneDuration, (this.fogToneElapsed || 0) + dt);
-      const k = this.fogToneElapsed / this.fogToneDuration;
-      const from = this.fogToneFrom || [0, 0, 0], target = this.fogToneTarget;
-      this.fogToneCurrent = [0, 1, 2].map(index => from[index] + (target[index] - from[index]) * k);
-      this.applyFogTone();
-      if (k >= 1) { this.fogToneTarget = null; this.fogToneDuration = 0; }
-    }
-    applyFogTone() {
-      if (!this.fog) return;
-      const channel = value => Math.round(255 * Math.max(0, Math.min(1, (255 + Math.min(0, Number(value || 0))) / 255)));
-      const [red, green, blue] = this.fogToneCurrent || [0, 0, 0];
-      this.fog.tint = (channel(red) << 16) | (channel(green) << 8) | channel(blue);
-    }
     // 103 Input Number: the game's own digit entry (entry.js), not a browser prompt.
     async inputNumber(state, command) {
       const variable = String(command.inputNumber.variable);
@@ -1813,25 +1704,6 @@ export async function startMwgPlayer(canvas, project) {
       }
       await this.runBranch(stay ? spec.stay : spec.noStay);
     }
-    // Change Weather (236): particles on the weather layer; a screen tint only when the layer could not be made.
-    setWeather(weather) {
-      const type = String(weather?.type || 'none').toLowerCase();
-      const power = Number(weather?.power || 0);
-      const wait = weather?.wait ? new Promise(resolve => setTimeout(resolve, Math.max(0, Number(weather.duration || 0)) * 1000)) : Promise.resolve();
-      if (type === 'none') {
-        this.weather = { type: 'none', power: 0 };
-        this.weatherLayer?.clear();
-        this.screenEffects?.clear();
-        return wait;
-      }
-      this.weather = { type, power };
-      if (this.weatherLayer) this.weatherLayer.set(type, power);
-      else if (this.screenEffects) {
-        const color = type === 'snow' ? 0xdcecff : type === 'storm' ? 0x53627a : 0x416fa8;
-        this.screenEffects.setTint(color, Math.max(0, Math.min(1, power / 9 * 0.35)));
-      }
-      return wait;
-    }
     async gameOver() {
       const present = request => this.presentDialogue(request);
       for (;;) {
@@ -1849,67 +1721,6 @@ export async function startMwgPlayer(canvas, project) {
         return;
       }
     }
-    troopPageActive(conditions, phase = 'start', activity = {}) {
-      if (!conditions || typeof conditions !== 'object') return true;
-      if (conditions.engine === 'lcf') {
-        if (conditions.noCondition) return false;
-        if (conditions.unsupportedCondition) {
-          const key = `${activity.troopId}:${activity.pageId}:lcf-condition`;
-          this.warnedLcfTroopConditions ||= new Set();
-          if (!this.warnedLcfTroopConditions.has(key)) { this.warnedLcfTroopConditions.add(key); console.warn('MWGP troop event condition is not supported', { troopId: activity.troopId, pageId: activity.pageId }); }
-          return false;
-        }
-        const beforeAction = conditions.turnValid || conditions.turnActor || conditions.turnEnemy || conditions.commandActor;
-        const afterAction = conditions.switchA !== undefined || conditions.switchB !== undefined || conditions.variable !== undefined || conditions.enemyHp || conditions.actorHp;
-        if (phase === 'beforeAction' && !beforeAction) return false;
-        if (phase === 'afterAction' && !afterAction) return false;
-        if (conditions.switchA !== undefined && !this.gameState.switch(String(conditions.switchA))) return false;
-        if (conditions.switchB !== undefined && !this.gameState.switch(String(conditions.switchB))) return false;
-        if (conditions.variable !== undefined && Number(this.gameState.variable(String(conditions.variable)) || 0) < Number(conditions.variableAtLeast || 0)) return false;
-        if (conditions.turnValid) {
-          const turn = Number(activity.turn ?? this.battleTurn ?? 0), first = Number(conditions.turnA || 0), interval = Number(conditions.turnB || 0);
-          if (turn < first || (interval > 0 && turn % interval !== first % interval)) return false;
-        }
-        if (conditions.commandActor && (Number(activity.actorId) !== Number(conditions.commandActor.actorId) || Number(activity.commandId) !== Number(conditions.commandActor.commandId))) return false;
-        const matchesTurns = (count, first, interval) => count >= Number(first || 0) && (!(Number(interval) > 0) || count % Number(interval) === Number(first || 0) % Number(interval));
-        if (conditions.turnActor && (Number(activity.actorId) !== Number(conditions.turnActor.actorId) || !matchesTurns(Number(activity.battlerTurn ?? activity.turn), conditions.turnActor.first, conditions.turnActor.interval))) return false;
-        if (conditions.turnEnemy && (activity.sourceKind !== 'enemy' || Number(activity.enemyIndex) !== Number(conditions.turnEnemy.index) || !matchesTurns(Number(activity.battlerTurn ?? activity.turn), conditions.turnEnemy.first, conditions.turnEnemy.interval))) return false;
-        if (conditions.enemyHp) {
-          const enemy = this.battleEnemies?.[Number(conditions.enemyHp.index)];
-          const percent = enemy && enemy.maxHp > 0 ? enemy.hp / enemy.maxHp * 100 : -1;
-          if (!enemy || enemy.appeared === false || percent < Number(conditions.enemyHp.min) || percent > Number(conditions.enemyHp.max)) return false;
-        }
-        if (conditions.actorHp) {
-          const actor = this.battleActors?.find(entry => Number(entry.actorId) === Number(conditions.actorHp.actorId));
-          const percent = actor && actor.maxHp > 0 ? actor.hp / actor.maxHp * 100 : -1;
-          if (!actor || percent < Number(conditions.actorHp.min) || percent > Number(conditions.actorHp.max)) return false;
-        }
-        return true;
-      }
-      if (conditions.switchValid && !this.gameState.switch(String(conditions.switchId))) return false;
-      if (conditions.actorValid && !(this.rpgExtra.party || []).includes(Number(conditions.actorId))) return false;
-      if (conditions.enemyValid) {
-        const enemy = this.battleEnemies?.[Number(conditions.enemyIndex)];
-        if (!enemy || enemy.appeared === false || enemy.hp <= 0) return false;
-      }
-      if (conditions.actorHp && conditions.actorValid) {
-        const actor = this.battleHero;
-        if (!actor || actor.maxHp <= 0 || actor.hp / actor.maxHp * 100 > Number(conditions.actorHp)) return false;
-      }
-      if (conditions.enemyHp && conditions.enemyValid) {
-        const enemy = this.battleEnemies?.[Number(conditions.enemyIndex)];
-        if (!enemy || enemy.appeared === false || enemy.hp / Math.max(1, enemy.maxHp) * 100 > Number(conditions.enemyHp)) return false;
-      }
-      if (conditions.turnValid) {
-        if (phase !== 'turn') return false;
-        const turn = Number(this.battleTurn || 0);
-        const first = Number(conditions.turnA || 0);
-        const interval = Number(conditions.turnB || 0);
-        if (turn < first || (interval > 0 && turn % interval !== first % interval)) return false;
-      }
-      if (conditions.turnEnding && phase !== 'turn') return false;
-      return true;
-    }
     async runBattleTroopEvents(troopId, phase = 'start', activity = {}) {
       const pages = this.projectTroopEvents?.[String(troopId)] || project.database?.troopEvents?.[String(troopId)] || [];
       for (const [pageIndex, page] of pages.entries()) {
@@ -1926,37 +1737,9 @@ export async function startMwgPlayer(canvas, project) {
         } catch (error) { console.warn('MWGP troop event failed; continuing battle', error); }
       }
     }
-    // Troop-event commands on the running battle's enemies (index -1 = all of them); outside a battle they warn.
-    battleEnemyTargets(spec, command) {
-      if (!this.battleEnemies) { this.unsupportedCommand(command, spec); return []; }
-      const index = Number(spec?.index);
-      return index < 0 ? this.battleEnemies : [this.battleEnemies[index]].filter(Boolean);
-    }
-    changeEnemyStat(kind, spec, state) {
-      const amount = this.resolveAmount(state, spec.amount) * (Number(spec.sign) < 0 ? -1 : 1);
-      for (const enemy of this.battleEnemyTargets(spec, kind)) {
-        if (kind === 'changeEnemyHp') { const floor = spec.allowDeath === true ? 0 : 1; enemy.gainHp(amount < 0 ? Math.max(floor - enemy.hp, amount) : amount); }
-        else if (kind === 'changeEnemyMp') enemy.gainMp(amount);
-        else enemy.tp = Math.max(0, Math.min(100, Number(enemy.tp || 0) + amount));
-      }
-    }
-    changeEnemyState(spec) {
-      for (const enemy of this.battleEnemyTargets(spec, 'changeEnemyState')) { if (spec.add) enemy.addState(spec.state, 1); else enemy.removeState(spec.state); }
-    }
     enemyTransform(spec) {
       const target = project.database?.enemies?.[Number(spec.enemyId)];
       for (const enemy of this.battleEnemyTargets(spec, 'enemyTransform')) { if (target) { enemy.source = target; enemy.hp = enemy.mhp; enemy.mp = enemy.mmp; } }
-    }
-    // 2003 Force Flee on enemies: they leave the fight (the runner counts an escaped enemy as gone).
-    enemyFlee(spec) {
-      for (const enemy of this.battleEnemyTargets(spec, 'enemyFlee')) enemy.escaped = true;
-    }
-    enemyAppear(spec) {
-      const index = Number(spec?.index);
-      const enemy = this.battleEnemies?.[index];
-      if (!this.battleEnemies) { this.unsupportedCommand('enemyAppear', spec); return; }
-      if (!enemy) return;
-      enemy.appeared = true;
     }
     // Full troop battle (src/player/battle.js) when the project has the MV/MZ database; the dialogue
     // duel below stays for manifests without one (XP conversions carry no database yet).
@@ -2045,20 +1828,6 @@ export async function startMwgPlayer(canvas, project) {
       this.battleStage = stage;
       this.stage.addChild(stage);
       this.refreshBattleStage();
-    }
-    refreshBattleStage() {
-      for (const { sprite, enemy } of this.battleSprites || []) {
-        sprite.visible = enemy.appeared !== false;
-        sprite.alpha = enemy.hp > 0 ? 1 : 0.15;
-      }
-      for (const { sprite, actor, sheet } of this.battleActorSprites || []) sprite.alpha = actor.hp > 0 || sheet ? 1 : 0.35;   // a posed actor lies down instead of fading
-      this.refreshBattleStatus();
-    }
-    destroyBattleStage() {
-      this.battleStage?.destroy({ children: true });
-      this.battleFx = null;
-      this.battleStatus = null;
-      this.battleStage = null; this.battleSprites = null; this.battleActorSprites = null;
     }
     async startTroopBattle(spec, database) {
       const troopId = spec.troopVariable ? Number(this.gameState.variable(String(spec.troopVariable)) || 0) : Number(spec.troopId || 0);
@@ -2648,29 +2417,6 @@ export async function startMwgPlayer(canvas, project) {
         default: console.warn(`MWGP actor operand sub ${sub} has no player equivalent; reading 0`); return 0;
       }
     }
-    // RM2003 Control Variables > Enemy (kind 8), from the active troop runner.
-    enemyStat(index, sub) {
-      const enemy = this.battleEnemies?.[Number(index)];
-      if (!enemy) { console.warn(`MWGP enemy operand names unknown troop member ${index}; reading 0`); return 0; }
-      switch (Number(sub)) {
-        case 0: return Number(enemy.hp || 0);
-        case 1: return Number(enemy.mp || 0);
-        case 2: return Number(enemy.mhp || 0);
-        case 3: return Number(enemy.mmp || 0);
-        case 4: return Number(enemy.atk || 0);
-        case 5: return Number(enemy.def || 0);
-        case 6: return Number(enemy.mat || 0);
-        case 7: return Number(enemy.agi || 0);
-        case 8: return Number(enemy.member?.enemyId ?? enemy.source?.id ?? 0);
-        case 9: return Number(enemy.atbGauge || 0);
-        default: return 0;
-      }
-    }
-    partyActorStat(index, sub) {
-      const actorId = this.rpgExtra.party?.[Number(index)];
-      if (actorId === undefined) { console.warn(`MWGP party-member operand names unknown member ${index}; reading 0`); return 0; }
-      return this.actorStat(actorId, sub);
-    }
     // 2000/2003 Key Input Processing (CommandKeyInputProc / KeyInputState.CheckInput): the value of the key asked for goes to the
     // variable - arrows 1-4 (down, left, right, up), decision 5, cancel 6, shift 7, digits 10-19, operators 20-24. Without
     // waiting it reads the keys held now; waiting it clears the variable, resets the triggers and waits for a fresh press, and
@@ -3053,13 +2799,6 @@ export async function startMwgPlayer(canvas, project) {
         this.windows.push(box);
       });
     }
-    // Pictures live in mwg's PictureLayer, addressed by name; the name is the RPG Maker picture id.
-    // MV/MZ draw pictures in id order (Spriteset_Base creates a Sprite_Picture for every slot up to
-    // maxPictures), so the layer's zIndex is the id there; XP and 2000/2003 draw them in show order,
-    // which is the layer's insertion order. `Picture` carries the real RGSS/MV tone (a per-channel
-    // offset plus a gray desaturation, applied as a colour matrix) instead of a multiply wash, and
-    // registers the XP `subtract` blend mode on first use.
-    picture(id) { return this.pictures.get(String(id)); }
     pictureBlendMode(value) {
       // Game_Picture.blendMode is 0 normal / 1 additive / 2 multiply / 3 screen; XP, VX, Ace and
       // 2000/2003 instead use the RGSS blend types 0 normal / 1 addition / 2 subtraction.
@@ -3086,96 +2825,6 @@ export async function startMwgPlayer(canvas, project) {
       sprite.setTone(null);
       sprite.pictureRotateSpeed = 0;
       sprite.mwgpCanvas = null;   // a Maniac Edit Picture starts again from the fresh art
-    }
-    erasePicture(id) {
-      this.cancelPictureTween(id);
-      this.pictures.erase(String(id));
-    }
-    cancelPictureTween(id, slot = null) {
-      // A replaced tween must release its waiter: MV lets the new command take
-      // over, it never leaves the old wait hanging. One slot per animated property group, like
-      // Game_Picture's own targets: a Move Picture never undoes the tone a Tint Picture is easing.
-      const slots = this.pictureTweens.get(id);
-      if (!slots) return;
-      for (const key of slot ? [slot] : ['move', 'tone']) {
-        const tween = slots[key];
-        if (!tween) continue;
-        delete slots[key];
-        tween.resolve?.();
-      }
-      if (!slots.move && !slots.tone) this.pictureTweens.delete(id);
-    }
-    startPictureTween(id, slot, from, to, duration, resolve) {
-      this.cancelPictureTween(id, slot);
-      const slots = this.pictureTweens.get(id) || {};
-      this.pictureTweens.set(id, slots);
-      slots[slot] = { from, to, duration, elapsed: 0, resolve };
-    }
-    // The state a picture tween interpolates: placement, scale, opacity and the tone, which the
-    // layer applies per picture. `tone` is the MV [red, green, blue, gray] quadruple.
-    pictureVisual(sprite) {
-      const tone = sprite?.tone || {};
-      return {
-        x: sprite?.x ?? 0, y: sprite?.y ?? 0,
-        scaleX: (sprite?.scale?.x ?? 1) * 100, scaleY: (sprite?.scale?.y ?? 1) * 100,
-        opacity: (sprite?.alpha ?? 1) * 255,
-        tone: [tone.red || 0, tone.green || 0, tone.blue || 0, tone.gray || 0],
-      };
-    }
-    applyPictureVisual(sprite, visual) {
-      sprite.x = visual.x; sprite.y = visual.y;
-      sprite.scale.set(visual.scaleX / 100, visual.scaleY / 100);
-      sprite.alpha = visual.opacity / 255;
-      const [red, green, blue, gray] = visual.tone;
-      sprite.setTone(red || green || blue || gray ? { red, green, blue, gray } : null);
-    }
-    movePicture(command) {
-      const sprite = this.picture(command.id);
-      if (sprite && command.blendMode !== undefined) sprite.setBlendMode(this.pictureBlendMode(command.blendMode));
-      const target = { x: command.x, y: command.y, scaleX: command.scaleX, scaleY: command.scaleY, opacity: command.opacity };
-      // MV still blocks the full duration on wait even when the picture is gone.
-      if (!sprite || !(command.duration > 0)) {
-        if (sprite) this.applyPictureVisual(sprite, { ...this.pictureVisual(sprite), ...target });
-        return command.wait ? new Promise(resolve => setTimeout(resolve, Math.max(0, command.duration) * 1000)) : Promise.resolve();
-      }
-      return new Promise(resolve => {
-        this.startPictureTween(command.id, 'move', this.pictureVisual(sprite), target, command.duration, command.wait ? resolve : null);
-        if (!command.wait) resolve();
-      });
-    }
-    tintPicture(command) {
-      const sprite = this.picture(command.id);
-      const target = { tone: (command.tone || [0, 0, 0, 0]).map(value => Number(value) || 0) };
-      if (!sprite || !(command.duration > 0)) {
-        if (sprite) this.applyPictureVisual(sprite, { ...this.pictureVisual(sprite), tone: target.tone });
-        return command.wait ? new Promise(resolve => setTimeout(resolve, Math.max(0, command.duration) * 1000)) : Promise.resolve();
-      }
-      return new Promise(resolve => {
-        this.startPictureTween(command.id, 'tone', this.pictureVisual(sprite), target, command.duration, command.wait ? resolve : null);
-        if (!command.wait) resolve();
-      });
-    }
-    updatePictures(dt) {
-      for (const sprite of this.pictures.container.children) if (sprite.pictureRotateSpeed) sprite.rotation += sprite.pictureRotateSpeed * dt;
-      for (const [id, slots] of this.pictureTweens) {
-        const sprite = this.picture(id);
-        for (const key of ['move', 'tone']) {
-          const tween = slots[key];
-          if (!tween) continue;
-          tween.elapsed += dt;
-          const t = tween.duration > 0 ? Math.min(1, tween.elapsed / tween.duration) : 1;
-          if (sprite) {
-            // Start from the live picture state so the two slots never undo each other.
-            const visual = this.pictureVisual(sprite);
-            const mix = (from, to) => from + (to - from) * t;
-            if (key === 'move') for (const field of ['x', 'y', 'scaleX', 'scaleY', 'opacity']) visual[field] = mix(tween.from[field], tween.to[field]);
-            else visual.tone = tween.to.tone.map((to, index) => Math.round(mix(tween.from.tone[index], to)));
-            this.applyPictureVisual(sprite, visual);
-          }
-          if (t >= 1) { delete slots[key]; tween.resolve?.(); }
-        }
-        if (!slots.move && !slots.tone) this.pictureTweens.delete(id);
-      }
     }
     installParallax(spec, url) {
       if (this.parallax) { this.stage.removeChild(this.parallax); this.parallax.destroy?.(); this.parallax = null; }
@@ -3245,22 +2894,6 @@ export async function startMwgPlayer(canvas, project) {
       box.alpha = 0;
       this.stage.addChild(box);
       this.mapName = { box, frames: 0 };
-    }
-    updateMapName(dt) {
-      const map = this.mapName;
-      if (!map) return;
-      map.frames += dt * 60;
-      // Fade in over 16 frames, hold, fade out over 16 frames from frame 166 (the window's +16 steps and 150-frame hold).
-      const fadeIn = Math.min(1, map.frames / 16);
-      const fadeOut = Math.max(0, 1 - Math.max(0, map.frames - 166) / 16);
-      map.box.alpha = Math.min(fadeIn, fadeOut);
-      if (map.frames >= 182) this.hideMapName();
-    }
-    hideMapName() {
-      if (!this.mapName) return;
-      this.mapName.box.removeFromParent?.();
-      this.mapName.box.destroy?.({ children: true });
-      this.mapName = null;
     }
     async openMenu() {
       this.hideMapName();
@@ -3358,13 +2991,6 @@ export async function startMwgPlayer(canvas, project) {
       if (!(duration > 0) || !distance) { this.cameraPan = to; this.panTween = null; this.updateCamera(); return Promise.resolve(); }
       return this.startPanTween(to, duration, command.wait === true);
     }
-    // A camera move: resolves when it ends if the command waits (Scroll Map with its wait flag, Pan Screen "wait until done").
-    startPanTween(to, duration, wait) {
-      this.panTween?.resolve?.();
-      const tween = { from: { ...this.cameraPan }, to, elapsed: 0, duration };
-      this.panTween = tween;
-      return wait ? new Promise(resolve => { tween.resolve = resolve; }) : Promise.resolve();
-    }
     // A called common event whose list has labels: its passages run as a story of their own inside the calling event.
     runInlineStory(story) {
       return this.runNestedPage({ story }, this.currentEvent);
@@ -3410,19 +3036,6 @@ export async function startMwgPlayer(canvas, project) {
         this.spriteFlashes.push({ overlay, source, strength, duration, elapsed: 0, resolve });
         if (!wait) resolve();
       });
-    }
-    updateSpriteFlashes(dt) {
-      for (let index = (this.spriteFlashes?.length || 0) - 1; index >= 0; index--) {
-        const flash = this.spriteFlashes[index];
-        flash.elapsed += dt;
-        flash.overlay.x = flash.source.x; flash.overlay.y = flash.source.y;
-        flash.overlay.alpha = flash.strength * Math.max(0, 1 - flash.elapsed / flash.duration);
-        if (flash.elapsed >= flash.duration) {
-          flash.overlay.removeFromParent?.(); flash.overlay.destroy?.();
-          this.spriteFlashes.splice(index, 1);
-          flash.resolve();
-        }
-      }
     }
     // 2000/2003 Pan Screen: Lock freezes the camera where it is while the hero walks on, Unlock lets it follow again, and Return
     // brings the camera back onto the hero (unlocking it) at the given speed.
@@ -3526,210 +3139,11 @@ export async function startMwgPlayer(canvas, project) {
       const walk = this.runMoveRoute(key, steps);
       if (spec.wait) await walk;
     }
-    // Maniac Key Input Proc Ex, one key: stores 1 in the variable while the key named by its Windows virtual-key code is down,
-    // else 0. Codes with no browser key (a mouse button, an unmapped OEM key) read as not pressed.
-    keyState(state, spec) {
-      const vk = Math.trunc(Number(spec.keyVar !== undefined ? state.game.variable(spec.keyVar) : spec.key) || 0);
-      const codes = virtualKeyCodes(vk);
-      state.game.setVariable(spec.variable, codes.some(code => this.rawKeys?.has(code)) ? 1 : 0);
-    }
-    // EasyRPG Animate Variable (2052). Its easing string may name one curve for
-    // the whole transition or a start/end pair separated by `/`.
-    async animateVariable(state, spec) {
-      const read = operand => Number(operand?.variable !== undefined ? state.game.variable(operand.variable) : operand?.value) || 0;
-      const target = Math.trunc(read(spec.target));
-      if (target <= 0) return;
-      const from = read(spec.start), to = read(spec.end);
-      const frames = Math.max(0, Math.min(36000, Math.trunc(read(spec.duration))));
-      const pause = Math.max(0, Math.min(3600, Math.trunc(read(spec.pause))));
-      const startEase = spec.easingStart || 'linear', endEase = spec.easingEnd || startEase;
-      const curve = (name, t) => {
-        const curves = {
-          linear: [.25,.25,.75,.75], ease: [.25,.1,.25,1], easeIn: [.42,0,1,1], easeOut: [0,0,.58,1], easeInOut: [.42,0,.58,1],
-          quadIn: [.55,.085,.68,.53], quadOut: [.25,.46,.45,.94], quadInOut: [.455,.03,.515,.955],
-          cubicIn: [.55,.055,.675,.19], cubicOut: [.215,.61,.355,1], cubicInOut: [.645,.045,.355,1],
-          quartIn: [.895,.03,.685,.22], quartOut: [.165,.84,.44,1], quartInOut: [.77,0,.175,1],
-          quintIn: [.755,.05,.855,.06], quintOut: [.23,1,.32,1], quintInOut: [.86,0,.07,1],
-          sineIn: [.47,0,.745,.715], sineOut: [.39,.575,.565,1], sineInOut: [.445,.05,.55,.95],
-          expoIn: [.95,.05,.795,.035], expoOut: [.19,1,.22,1], expoInOut: [1,0,0,1],
-          circIn: [.6,.04,.98,.335], circOut: [.075,.82,.165,1], circInOut: [.785,.135,.15,.86],
-          backIn: [.6,-.28,.735,.045], backOut: [.175,.885,.32,1.275], backInOut: [.68,-.55,.265,1.55]
-        };
-        name = name.toLowerCase();
-        const match = name.match(/^(elastic|bounce)(in|out|inout)$/);
-        if (match?.[1] === 'bounce') {
-          const out = x => x < 1/2.75 ? 7.5625*x*x : x < 2/2.75 ? 7.5625*(x-=1.5/2.75)*x+.75 : x < 2.5/2.75 ? 7.5625*(x-=2.25/2.75)*x+.9375 : 7.5625*(x-=2.625/2.75)*x+.984375;
-          if (match[2] === 'out') return out(t);
-          if (match[2] === 'in') return 1 - out(1 - t);
-          return t < .5 ? (1 - out(1 - 2*t))/2 : (1 + out(2*t - 1))/2;
-        }
-        if (match?.[1] === 'elastic') {
-          if (t === 0 || t === 1) return t;
-          const phase = (t - .075) * 2 * Math.PI / .3;
-          if (match[2] === 'in') return -(2 ** (10 * (t - 1))) * Math.sin(phase);
-          if (match[2] === 'out') return 2 ** (-10 * t) * Math.sin(phase) + 1;
-          return t < .5 ? -(2 ** (20*t - 10)) * Math.sin((2*t - 1.075) * 2 * Math.PI / .3) / 2 : 2 ** (-20*t + 10) * Math.sin((2*t - 1.075) * 2 * Math.PI / .3) / 2 + 1;
-        }
-        const bezier = name.match(/^bezier\(([^)]+)\)$/);
-        const points = bezier ? bezier[1].split(',').map(Number) : curves[name] || curves.linear;
-        const [x1,y1,x2,y2] = points;
-        const sample = (a, b, u) => 3*(1-u)**2*u*a + 3*(1-u)*u**2*b + u**3;
-        const slope = u => 3*(1-u)**2*x1 + 6*(1-u)*u*(x2-x1) + 3*u*u*(1-x2);
-        let u = t;
-        for (let i = 0; i < 5; i++) {
-          const error = sample(x1, x2, u) - t, dx = slope(u);
-          if (Math.abs(error) < .001 || Math.abs(dx) < .0001) break;
-          u -= error / dx;
-        }
-        return sample(y1, y2, u);
-      };
-      const set = value => state.game.setVariable(String(target), Math.round(value));
-      if (!frames) { set(to); return; }
-      set(from);
-      for (let frame = 1; frame <= frames; frame++) {
-        const t = frame / frames;
-        const amount = t < .5 ? curve(startEase, t * 2) * .5 : .5 + curve(endEase, (t - .5) * 2) * .5;
-        set(from + (to - from) * amount);
-        if (frame < frames) await new Promise(resolve => setTimeout(resolve, Math.max(1, pause) * 1000 / 60));
-      }
-    }
-    // Maniac Get Save Info: the date (YYMMDD) and time (HHMMSS, UTC like the engine's gmtime) a file was saved, its leader's level
-    // and HP, in four variables; zeros for an empty or invalid file. The save's face pictures are not shown.
-    getSaveInfo(state, spec) {
-      const slot = this.slotFromSpec(state, spec);
-      const item = slot >= 1 && slot <= SLOT_COUNT ? this.savedSlots().get(slot) : null;
-      const values = [0, 0, 0, 0];
-      if (item) {
-        const when = new Date(item.meta?.savedAt);
-        if (!Number.isNaN(when.getTime())) {
-          values[0] = (when.getUTCFullYear() % 100) * 10000 + (when.getUTCMonth() + 1) * 100 + when.getUTCDate();
-          values[1] = when.getUTCHours() * 10000 + when.getUTCMinutes() * 100 + when.getUTCSeconds();
-        }
-        const leader = item.meta?.preview?.leader ?? item.meta?.leader;
-        values[2] = Number(leader?.level || 0); values[3] = Number(leader?.hp || 0);
-      }
-      values.forEach((value, index) => state.game.setVariable(spec.vars[index], value));
-    }
-    // EasyRPG Wait For Single Movement: the event waits until the character has no move route running, then stores 1 in the
-    // result variable. The engine's failure limit (cancel a route that keeps bumping) has no counterpart here: a route is
-    // simply waited out.
-    waitForMovement(state, spec) {
-      const raw = spec.targetVar !== undefined ? Number(state.game.variable(spec.targetVar)) : null;
-      const key = raw === null ? (spec.target === 'self' && this.currentEvent ? `event:${this.currentEvent.id}` : spec.target)
-        : raw === 0 || raw === 10001 ? 'player' : raw === 10005 && this.currentEvent ? `event:${this.currentEvent.id}` : `event:${raw}`;
-      const running = () => [...this.activeRoutes].some(route => route.key === key);
-      return new Promise(resolve => {
-        const finish = () => { if (spec.resultVar !== undefined) state.game.setVariable(spec.resultVar, 1); resolve(); };
-        if (!running()) { finish(); return; }
-        const timer = setInterval(() => { if (!running()) { clearInterval(timer); finish(); } }, 33);
-      });
-    }
-    // EasyRPG Trigger Event At: starts the Action page of the event standing on a cell, as if the decision key had been pressed
-    // in front of it (nothing happens on an empty cell or an event whose active page is not an Action page).
-    triggerEventAt(state, spec) {
-      const x = Math.trunc(Number(spec.xVar !== undefined ? state.game.variable(spec.xVar) : spec.x) || 0);
-      const y = Math.trunc(Number(spec.yVar !== undefined ? state.game.variable(spec.yVar) : spec.y) || 0);
-      this.runEventAt(x, y, 'action');
-    }
     // Maniac Get Game Info, the parts that exist here: map size (width, then height in the next variable) and the map's tileset id.
     getGameInfo(state, spec) {
       const first = Number(spec.variable);
       if (spec.info === 'mapSize') { state.game.setVariable(String(first), map.width); state.game.setVariable(String(first + 1), map.height); }
       else if (spec.info === 'tileset') state.game.setVariable(String(first), Number(map.tilesetId || 0));
-    }
-    // Maniac Get Picture Info (EasyRPG's CommandManiacGetPictureInfo): writes the picture's position (and size) into four
-    // variables; a missing picture writes zeros. info 0 = current position at the image's natural size, 1 = current position and
-    // scaled size, 2 = where a running move ends. origin 0 keeps the point, 1 turns a centre into a top-left corner, 2 gives
-    // left, top, right, bottom.
-    getPictureInfo(state, spec) {
-      const id = Number(spec.pictureVar !== undefined ? state.game.variable(spec.pictureVar) : spec.picture);
-      const sprite = id > 0 ? this.picture(id) : null;
-      let x = 0, y = 0, width = 0, height = 0;
-      if (sprite) {
-        const tween = this.pictureTweens.get(id)?.move?.to;
-        const natural = { width: sprite.texture?.width ?? sprite.width / Math.abs(sprite.scale.x || 1), height: sprite.texture?.height ?? sprite.height / Math.abs(sprite.scale.y || 1) };
-        const from = spec.info === 2 && tween ? tween : { x: sprite.x, y: sprite.y, scaleX: sprite.scale.x * 100, scaleY: sprite.scale.y * 100 };
-        x = Math.round(from.x); y = Math.round(from.y); width = natural.width; height = natural.height;
-        if (spec.info >= 1) { width = Math.round(width * Math.abs(from.scaleX) / 100); height = Math.round(height * Math.abs(from.scaleY) / 100); }
-        if (spec.origin >= 1) { x -= Math.trunc(width / 2); y -= Math.trunc(height / 2); }
-        if (spec.origin === 2) { width += x; height += y; }
-      }
-      [x, y, width, height].forEach((value, index) => state.game.setVariable(spec.vars[index], value));
-    }
-    // Maniac Change Picture Id: re-keys displayed pictures (move onto an id, swap two ids, slide a block by a distance), a
-    // range at a time, walking from the far end when the ranges overlap like EasyRPG's loop. A picture moved onto an
-    // occupied id replaces it. Ids below 1 are ignored.
-    changePictureId({ op, from, size, arg }) {
-      const target = op === 'slide' ? from + arg : arg;
-      // The layer addresses a picture by name, so a re-key captures the old picture, erases both
-      // ids and shows the captured art, placement, tone, rotation and blend mode under the new one.
-      // A picture moved onto an occupied id replaces it, and re-showing puts it on top, which is
-      // what the old map-plus-container did for a replaced id.
-      const capture = id => {
-        const sprite = this.picture(id);
-        if (!sprite) return null;
-        return {
-          texture: sprite.texture, x: sprite.x, y: sprite.y,
-          originX: sprite.anchor.x, originY: sprite.anchor.y,
-          scaleX: sprite.scale.x, scaleY: sprite.scale.y, alpha: sprite.alpha,
-          rotation: sprite.rotation, blendMode: sprite.blendMode, tone: { ...sprite.tone },
-          canvas: sprite.mwgpCanvas, rotateSpeed: sprite.pictureRotateSpeed,
-        };
-      };
-      const restore = (id, saved) => {
-        if (!saved) return;
-        const { tone, canvas, rotateSpeed, ...options } = saved;
-        const sprite = this.pictures.show(String(id), this.pictureOptions({ ...options, zIndex: Number(id) }));
-        sprite.setTone(tone.red || tone.green || tone.blue || tone.gray ? tone : null);
-        sprite.mwgpCanvas = canvas;
-        sprite.pictureRotateSpeed = rotateSpeed || 0;
-      };
-      const takeOut = id => {
-        // Erase without cancelling the running tween: the old map kept it and re-keyed it.
-        const tween = this.pictureTweens.get(id) || null;
-        this.pictureTweens.delete(id);
-        this.pictures.erase(String(id));
-        return tween;
-      };
-      const move = (a, b) => {
-        if (a < 1 || b < 1 || a === b) return;
-        const saved = capture(a), tween = takeOut(a);
-        takeOut(b);
-        restore(b, saved);
-        if (tween) this.pictureTweens.set(b, tween);
-      };
-      const swap = (a, b) => {
-        if (a < 1 || b < 1 || a === b) return;
-        const first = capture(a), second = capture(b);
-        const tweenA = takeOut(a), tweenB = takeOut(b);
-        restore(a, second); restore(b, first);
-        if (tweenB) this.pictureTweens.set(a, tweenB);
-        if (tweenA) this.pictureTweens.set(b, tweenA);
-      };
-      for (let i = 0; i < Math.max(0, size); i++) {
-        const index = target > from ? size - 1 - i : i;
-        (op === 'swap' ? swap : move)(from + index, target + index);
-      }
-    }
-    // Maniac Save / Load into a numbered file: this player keeps SLOT_COUNT files, so a slot outside 1..SLOT_COUNT is refused
-    // (a save stores 0 in its result variable, a load does nothing); a load of an empty file does nothing too.
-    slotFromSpec(state, spec) { return Math.trunc(Number(spec.slotVar !== undefined ? state.game.variable(spec.slotVar) : spec.slot) || 0); }
-    saveSlot(state, spec) {
-      const slot = this.slotFromSpec(state, spec);
-      let saved = false;
-      if (slot >= 1 && slot <= SLOT_COUNT) { this.saveGame(slot); saved = this.savedSlots().has(slot); }
-      else console.warn(`MWGP Maniac save: slot ${slot} is outside 1..${SLOT_COUNT}`);
-      if (spec.resultVar !== undefined) state.game.setVariable(spec.resultVar, saved ? 1 : 0);
-    }
-    loadSlot(state, spec) {
-      const slot = this.slotFromSpec(state, spec);
-      if (slot >= 1 && slot <= SLOT_COUNT && this.savedSlots().has(slot)) this.loadGame(slot);
-    }
-    // Maniac Get Mouse Position: the pointer's last position over the canvas (0, 0 until it has moved over it).
-    mousePosition(state, spec) {
-      const point = this.pointerPosition || { x: 0, y: 0 };
-      state.game.setVariable(spec.xVar, point.x);
-      state.game.setVariable(spec.yVar, point.y);
     }
     // 2000/2003 Tile Substitution: every cell of the layer showing the `from` tile shows `to` instead, for the rest of the visit.
     // Redrawn through the same tile-to-frame path the map was built with; passability follows the new tile's flags.
@@ -3747,112 +3161,6 @@ export async function startMwgPlayer(canvas, project) {
       const frame = isNativeAutotile(tile) ? mwg.EMPTY : tileToFrame(tile, renderSheetEntries, sheets, mwg, isXp, tilesetFlags, frameBase);
       this.tileMap.setTile(`rpgm-${layer}`, x, y, above ? mwg.EMPTY : frame);
       this.aboveMap.setTile('rpgm-above-0', x, y, above ? frame : mwg.EMPTY);
-    }
-    // Maniac Control ATB Gauge. This player's battle is turn based, but each battler carries a gauge (0..300000) that orders the actions
-    // of a turn (the fullest acts first, speed breaks ties): the command sets, adds to or subtracts from it, as a value or as a percentage
-    // of the full gauge. No gauge is drawn and nothing fills it during a turn.
-    controlAtbGauge(state, spec) {
-      const actors = this.battleActors, enemies = this.battleEnemies;
-      if (!actors || !enemies) { this.unsupportedCommand('controlAtbGauge', spec); return; }
-      const read = operand => Math.trunc(Number(operand.variable !== undefined ? state.game.variable(operand.variable) : operand.value) || 0);
-      const reference = read(spec.ref), full = 300000;
-      const raw = read(spec.amount), amount = spec.percent ? Math.trunc(raw / 100 * full) : raw;
-      const apply = battler => {
-        if (!battler) { console.warn(`MWGP controlAtbGauge: no battler for target ${spec.target} reference ${reference}; skipping`); return; }
-        const current = Number(battler.atbGauge) || 0;
-        const next = spec.operation === 'set' ? amount : spec.operation === 'add' ? current + amount : current - amount;
-        battler.atbGauge = Math.max(0, Math.min(full, next));
-      };
-      if (spec.target === 0) apply(actors.find(candidate => Number(candidate.source?.id) === reference));
-      else if (spec.target === 1) apply(actors[reference]);
-      else if (spec.target === 2) actors.forEach(apply);
-      else if (spec.target === 3) apply(enemies[reference]);
-      else enemies.forEach(apply);
-    }
-    // Maniac Control Battle: registers (or clears, with common event 0) the common event a battle hook runs. Only the "state added"
-    // hook is fired by this player's battle; the others are stored but never run (no ATB gauge, no damage pop or targeting stage).
-    controlBattleHook(state, spec) {
-      const common = spec.commonEvent !== undefined ? spec.commonEvent : Math.trunc(Number(state.game.variable(spec.commonEventVar)) || 0);
-      ((this.rpgExtra.system ||= {}).maniacHooks ||= {})[spec.hook] = { commonEvent: common, variable: spec.variable };
-    }
-    controlMessageHook(spec) {
-      const system = this.rpgExtra.system ||= {};
-      if (spec.reset) { delete system.maniacMessageHook; return; }
-      const hook = system.maniacMessageHook ||= { flags: 0 };
-      if (spec.flag && spec.commonEvent === undefined) { hook.flags |= Number(spec.flag); return; }
-      Object.assign(hook, { commonEvent: Number(spec.commonEvent) || 0, systemVariable: Number(spec.systemVariable) || 0,
-        systemString: Number(spec.systemString) || 0, userVariable: Number(spec.userVariable) || 0, userString: Number(spec.userString) || 0 });
-      if (spec.flag) hook.flags |= Number(spec.flag);
-    }
-    async runManiacMessageHook(flag) {
-      const hook = this.rpgExtra.system?.maniacMessageHook;
-      if (this.maniacMessageHookDepth || !(Number(hook?.flags) & flag) || !(Number(hook?.commonEvent) > 0)) return;
-      this.maniacMessageHookDepth = 1;
-      try { await this.runCommonEvent(hook.commonEvent); }
-      finally { this.maniacMessageHookDepth = 0; }
-    }
-    async runManiacHook(type, values) {
-      const hook = this.rpgExtra.system?.maniacHooks?.[type];
-      if (!hook || !(hook.commonEvent > 0)) return;
-      values.forEach((value, index) => this.gameState.setVariable(String(hook.variable + index), value));
-      await this.runCommonEvent(hook.commonEvent);
-    }
-    // Maniac Change Battle Command Ex is a battle-only override. Older manifests
-    // carry only `escape`, which remains supported as a legacy setting.
-    battleOptions(spec) {
-      if (spec.commands) {
-        if (!this.battleControls) return;
-        this.activeBattleOptions = { rowCommand: spec.rowCommand === true, commands: { ...spec.commands } };
-        this.battleControls.setEscape?.(spec.commands.escape !== false);
-      } else {
-        (this.rpgExtra.system ||= {}).battleEscape = spec.escape !== false;
-        this.battleControls?.setEscape?.(spec.escape !== false);
-      }
-    }
-    // Maniac Control ATB Gauge (3010). The event command is intentionally battle-only;
-    // target selectors mirror EasyRPG: actor id, party member index, party, enemy index, troop.
-    atbGauge(state, spec) {
-      if (!this.battleActors || !this.battleEnemies) { this.unsupportedCommand('atbGauge', spec); return; }
-      const operand = item => item.variableNumber !== undefined
-        ? Number(state.game.variable(String(state.game.variable(String(item.variableNumber)) || 0)) || 0)
-        : item.variable !== undefined ? Number(state.game.variable(String(item.variable)) || 0) : Number(item.value || 0);
-      const selector = Math.trunc(operand(spec.target));
-      const targets = spec.targetType === 0 ? [this.battleActors.find(actor => Number(actor.source?.id) === selector)].filter(Boolean)
-        : spec.targetType === 1 ? [this.battleActors[selector]].filter(Boolean)
-          : spec.targetType === 2 ? this.battleActors
-            : spec.targetType === 3 ? [this.battleEnemies[selector]].filter(Boolean) : this.battleEnemies;
-      const raw = operand(spec.value);
-      const amount = Math.round(spec.valueType === 1 ? raw * 3000 : raw);
-      if (!targets.length) { console.warn(`MWGP Maniac ATB gauge: no target for type ${spec.targetType}, selector ${selector}`); return; }
-      for (const battler of targets) {
-        const next = spec.operation === 0 ? amount : spec.operation === 1 ? battler.atbGauge + amount : battler.atbGauge - amount;
-        battler.atbGauge = Math.max(0, Math.min(300000, next));
-      }
-      this.refreshBattleStage();
-    }
-    // Maniac Get Battle Info, during a battle: stat modifiers, states or flags of one battler, or a head count of a side, written to
-    // variables (a battler that is not there leaves them untouched, like EasyRPG's warning path). Battle positions are not modelled
-    // (x and y read 0) and element resistance shifts are not read; a modifier is the buff level, -2..2.
-    getBattleInfo(state, spec) {
-      const actors = this.battleActors, enemies = this.battleEnemies;
-      if (!actors || !enemies) { this.unsupportedCommand('getBattleInfo', spec); return; }
-      const reference = Math.trunc(Number(spec.ref.variable !== undefined ? state.game.variable(spec.ref.variable) : spec.ref.value) || 0);
-      const first = Number(spec.variable), set = (offset, value) => state.game.setVariable(String(first + offset), Number(value));
-      const canAct = battler => battler.alive && battler.canMove !== false;
-      if (spec.target === 2 || spec.target === 4) {
-        const side = spec.target === 2 ? actors : enemies;
-        set(0, side.filter(battler => spec.info === 0 ? true : spec.info === 1 ? !battler.dead : canAct(battler)).length);
-        return;
-      }
-      const battler = spec.target === 0 ? actors.find(candidate => Number(candidate.source?.id) === reference)
-        : spec.target === 1 ? actors[reference] : enemies[reference];
-      if (!battler) { console.warn(`MWGP getBattleInfo: no battler for target ${spec.target} reference ${reference}; skipping`); return; }
-      if (spec.info === 0) [2, 3, 4, 6].forEach((param, index) => set(index, battler.buffs?.[param] || 0));
-      else if (spec.info === 1) {
-        const total = Math.max(0, (this.project?.database?.states?.length ?? 1) - 1);
-        set(0, total);
-        for (let id = 1; id <= total; id++) set(id, battler.states?.some(entry => Number(entry.id) === id) ? 1 : 0);
-      } else [0, 0, canAct(battler) ? 1 : 0, battler.guarding ? 1 : 0, 0, battler.appeared === false ? 0 : 1].forEach((value, index) => set(index, value));
     }
     // Maniac Edit Picture: writes width x height pixels, one 0xAARRGGBB value per variable starting at `firstVariable`, into the
     // picture's own canvas (an image picture is first copied onto one, so the shared texture stays untouched). Flags: opaque replaces
@@ -3964,34 +3272,6 @@ export async function startMwgPlayer(canvas, project) {
       sprite.setTone(null);
       sprite.pictureRotateSpeed = 0;
     }
-    // Maniac string variables t[n] (Control Strings): kept in rpgExtra.strings so a save carries them; \T[n] in a message
-    // prints one. Supported here: assign or append text, numbers, switch states and three-piece concatenations, string to
-    // number, string length. Ranges, searching, splitting, files and the other functions are not read.
-    controlString(state, spec) {
-      const strings = this.rpgExtra.strings ||= {};
-      const intOf = operand => operand.value !== undefined ? Number(operand.value)
-        : operand.variable !== undefined ? Number(state.game.variable(operand.variable))
-          : Number(state.game.variable(String(Number(state.game.variable(operand.variableVariable)))));
-      const target = spec.target.id !== undefined ? Number(spec.target.id) : Math.trunc(Number(state.game.variable(spec.target.idVar)));
-      if (!(target > 0)) return;
-      if (spec.op === 'toNum' || spec.op === 'length') {
-        const text = String(strings[target] ?? '');
-        const value = spec.op === 'length' ? [...text].length : (Number.parseInt(text, spec.hex ? 16 : 10) || 0);
-        state.game.setVariable(spec.variable, value);
-        return;
-      }
-      const textOf = part => part.text !== undefined ? part.text
-        : part.ref !== undefined ? String(strings[Number(part.ref)] ?? '')
-          : part.refVar !== undefined ? String(strings[Math.trunc(Number(state.game.variable(part.refVar)))] ?? '')
-            : part.number !== undefined ? String(Math.trunc(intOf(part.number)))
-              : state.game.switch(String(Math.trunc(intOf(part.switchState)))) ? 'ON' : 'OFF';
-      let result = spec.parts.map(textOf).join('');
-      if (spec.pad) {   // PrependMin: a negative size pads on the right, a positive one on the left
-        const size = Math.trunc(intOf(spec.pad.size)), width = Math.abs(size), have = [...result].length;
-        if (have < width) result = size < 0 ? result + spec.pad.char.repeat(width - have) : spec.pad.char.repeat(width - have) + result;
-      }
-      strings[target] = spec.op === 'cat' ? String(strings[target] ?? '') + result : result;
-    }
     // Maniac Rewrite Map: cells outside the map are left alone; range mode reads one tile index per cell.
     rewriteMap(state, spec) {
       const read = operand => Math.trunc(Number(typeof operand === 'number' ? operand : operand.value !== undefined ? operand.value
@@ -4013,12 +3293,6 @@ export async function startMwgPlayer(canvas, project) {
         const tileFrame = spec.frame !== undefined ? spec.frame : chipsetFrameFor(chipIdForIndex(raw, spec.layer === 1));
         this.paintTile(spec.layer, mapX, mapY, tileFrame);
       }
-    }
-    // 2000/2003 Control Switches whose target id is held in a variable.
-    setSwitchIndirect(state, spec) {
-      const id = String(state.game.variable(String(spec.variable)) ?? 0);
-      if (!(Number(id) > 0)) { console.warn(`MWGP setSwitchIndirect: variable ${spec.variable} holds ${id}, not a switch id; skipping`); return; }
-      state.game.setSwitch(id, spec.mode === 'toggle' ? !state.game.switch(id) : spec.mode === 'on');
     }
     // 2000/2003 Simulated Attack: the engine uses the actor's current DEF/SPI,
     // including equipment and states, then applies its single integer variance roll.
@@ -4269,36 +3543,6 @@ export async function startMwgPlayer(canvas, project) {
       if (partyIndex === 0) this.refreshPartyVisuals();
       else if (partyIndex > 0) this.buildFollowers(this.world);
     }
-    // 124 Control Timer: counts down in seconds while the map runs; condition 111/timer reads it, and
-    // Sprite_Timer shows the remaining time at the top right of the screen while it works.
-    // 124 Control Timer: counts down in seconds while the map runs; condition 111/timer reads it, and
-    // Sprite_Timer shows the remaining time at the top right of the screen while it works. RPG2003 has
-    // two independent timers: id 0 lives in rpgExtra.timer (existing saves keep working), id 1 in
-    // rpgExtra.timer2. Conditions and the kind-7 operand read the first unless the command names id 1.
-    setTimer(spec, state) {
-      const key = Number(spec.id) >= 1 ? 'timer2' : 'timer';
-      const get = () => this.rpgExtra[key];
-      if (spec.stop) { const t = get(); if (t) t.working = false; this.hideTimer(spec.id); return; }
-      // RM2000/2003 split the engine's one timer command in three: set the time (without starting), start, stop.
-      if (spec.set !== undefined || spec.setVariable !== undefined) {
-        const seconds = spec.set !== undefined ? Number(spec.set) : Number(state?.game?.variable(String(spec.setVariable)) || 0);
-        const t = get();
-        this.rpgExtra[key] = { seconds: Math.max(0, seconds), working: Boolean(t?.working) };
-        return;
-      }
-      if (spec.resume) { const t = get(); if (t) { t.working = true; this.showTimer(spec.id); } return; }
-      this.rpgExtra[key] = { seconds: Math.max(0, Number(spec.start || 0)), working: true };
-      this.showTimer(spec.id);
-    }
-    tickTimer(dt) {
-      for (const id of [0, 1]) {
-        const timer = this.rpgExtra[Number(id) >= 1 ? 'timer2' : 'timer'];
-        if (!timer?.working) { this.hideTimer(id); continue; }
-        timer.seconds = Math.max(0, timer.seconds - dt);
-        if (timer.seconds <= 0) timer.working = false;   // the engine's onExpire aborts a battle; on the map nothing else happens
-        this.updateTimerDisplay(id);
-      }
-    }
     // Sprite_Timer: a small dark band with the M:SS count, top right, above the map and below the windows;
     // the second timer stacks underneath while it works.
     showTimer(id = 0) {
@@ -4317,25 +3561,6 @@ export async function startMwgPlayer(canvas, project) {
         this.timerBoxes[id] = { box, label, shown: null };
         this.updateTimerDisplay(id, true);
       } catch { this.timerBoxes[id] = null; }
-    }
-    updateTimerDisplay(id = 0, force = false) {
-      const timer = this.rpgExtra[Number(id) >= 1 ? 'timer2' : 'timer'];
-      if (!timer?.working) { this.hideTimer(id); return; }
-      this.timerBoxes ||= {};
-      if (!this.timerBoxes[id]) { this.showTimer(id); return; }
-      const text = formatTimer(timer.seconds);
-      const shown = this.timerBoxes[id];
-      if (force || text !== shown.shown) { shown.shown = text; try { shown.label.setText ? shown.label.setText(text) : (shown.label.text = text); } catch { /* label gone */ } }
-    }
-    hideTimer(id) {
-      const ids = id === undefined ? Object.keys(this.timerBoxes || {}) : [id];
-      for (const key of ids) {
-        const box = this.timerBoxes?.[key];
-        if (!box) continue;
-        box.box.removeFromParent?.();
-        box.box.destroy?.({ children: true });
-        delete this.timerBoxes[key];
-      }
     }
     // 206 Get on/off Vehicle, the same action as pressing the vehicle key facing one.
     boardVehicle() { this.tryVehicleAction(); }
@@ -4356,12 +3581,6 @@ export async function startMwgPlayer(canvas, project) {
         document.body.appendChild(video);
         video.play?.().catch(() => { console.warn(`MWGP movie '${name}' was blocked from playing`); done(); });
       });
-    }
-    // 339 Force Action (only inside a troop event; elsewhere the engine has no battler to act).
-    async forceAction(spec) {
-      if (!this.battleControls?.forceAction) { this.unsupportedCommand('forceAction', spec); return; }
-      await this.battleControls.forceAction(spec);
-      this.refreshBattleStage();
     }
     // ---- battle status panel: name, HP / MP / TP gauges (the engine's gauge colours) -------------------------------
     // Top right of the stage, clear of the message box at the bottom. One row per battle member.
@@ -4404,27 +3623,6 @@ export async function startMwgPlayer(canvas, project) {
       this.battleStatus = { panel, rows };
       this.refreshBattleStatus();
     }
-    refreshBattleStatus() {
-      const palette = gaugePalette();
-      for (const row of this.battleStatus?.rows || []) {
-        const { actor } = row;
-        const set = (part, value, max) => {
-          if (!part) return;
-          part.bar.setValue(max > 0 ? Math.max(0, Math.min(1, value / max)) : 0, 1);
-          part.value.setText(max > 0 ? `${Math.max(0, Math.round(value))}/${Math.round(max)}` : `${Math.round(value)}`);
-        };
-        set(row.hp, actor.hp, actor.mhp); set(row.mp, actor.mp, actor.mmp);
-        if (row.tp) { row.tp.bar.setValue(Math.max(0, Math.min(1, actor.tp / 100)), 1); row.tp.value.setText(String(Math.round(actor.tp))); }
-        // Window_Base.hpColor: knockout when dead, crisis under a quarter, else normal.
-        row.name.setColor(actor.dead ? palette.knockout : actor.isDying ? palette.crisis : palette.text);
-      }
-    }
-    // ---- actor poses (Sprite_Actor motions) -----------------------------------------------------------------------
-    svEntry(actor) { return this.battleActorSprites?.find(entry => entry.actor === actor && entry.sheet) || null; }
-    svMotion(actor, name) {
-      const entry = this.svEntry(actor);
-      if (entry) entry.motion = { name, elapsed: 0, oneShot: !SV_MOTIONS[name]?.loop };
-    }
     updateBattlePoses(dt) {
       const database = project.database;
       for (const entry of this.battleActorSprites || []) {
@@ -4443,45 +3641,17 @@ export async function startMwgPlayer(canvas, project) {
         if (texture && entry.sprite.texture !== texture) entry.sprite.texture = texture;
       }
     }
-    // ---- battle effects: damage popups, hit shakes, attack steps, skill animations ---------------------------------
-    // Popups use mwg' FloatingTextStack (stacked, rising, fading numbers). Motions are small offsets applied to
-    // a sprite's stored home position and always return to it. None of this changes the battle's outcome: the runner
-    // reports what happened through hooks.onUse / hooks.onEffect and this only draws it.
-    battleSpriteFor(battler) {
-      return (battler.isActor ? this.battleActorSprites : this.battleSprites)?.find(entry => (entry.actor || entry.enemy) === battler)?.sprite || null;
-    }
     battlePointFor(battler) {
       const sprite = this.battleSpriteFor(battler);
       if (sprite) return { x: sprite.fxBase?.x ?? sprite.x, y: (sprite.fxBase?.y ?? sprite.y) - (sprite.height || 0) / 2, feetY: sprite.fxBase?.y ?? sprite.y, height: sprite.height || 0, sprite };
       const index = Number(battler.index || 0);
       return battler.isActor ? { x: game.width * 0.78, y: game.height * (0.45 + index * 0.06), feetY: game.height * (0.5 + index * 0.06), height: 0 } : { x: game.width * (0.25 + index * 0.1), y: game.height * 0.4, feetY: game.height * 0.45, height: 0 };
     }
-    battleMotion(sprite, motion) {
-      if (!sprite) return;
-      sprite.fxBase ||= { x: sprite.x, y: sprite.y };
-      this.battleFx.motions = this.battleFx.motions.filter(entry => entry.sprite !== sprite);   // a new motion replaces a running one
-      this.battleFx.motions.push({ sprite, t: 0, ...motion });
-    }
     battleUse({ subject, item, isItem }) {
       if (subject.isActor) this.svMotion(subject, svActionMotion(subject, item, isItem, project.database));
       // The attacker steps toward the enemy (actors move left, enemies right) and back.
       const sprite = this.battleSpriteFor(subject);
       if (sprite) this.battleMotion(sprite, { kind: 'step', dx: (subject.isActor ? -1 : 1) * 24 * (sprite.scale?.x || 1), dur: 0.35 });
-    }
-    battleEffect(effect) {
-      if (!this.battleFx) return;
-      const { target, kind } = effect;
-      const point = this.battlePointFor(target);
-      const push = (text, color, size = 22) => this.battleFx.stack.push({ text, color, size, x: point.x, y: point.y, key: target.isActor ? `a${target.index}` : `e${target.index}` });
-      if (target.isActor) { if (kind === 'miss') this.svMotion(target, 'evade'); else if (effect.hp < 0) this.svMotion(target, 'damage'); }
-      if (kind === 'miss') { push('Miss', 0xb0b0b0, 18); return; }
-      if (effect.hp) {
-        const amount = Math.abs(effect.hp);
-        if (effect.hp < 0) { push(String(amount), target.isActor ? 0xff7070 : 0xffffff, effect.critical ? 30 : 22); this.battleMotion(point.sprite, { kind: 'shake', amp: 6 * (point.sprite?.scale?.x || 1), dur: 0.3 }); }
-        else push(String(amount), 0x90ee90);
-      }
-      if (effect.mp) push(String(Math.abs(effect.mp)), effect.mp < 0 ? 0xc090ff : 0x80c8ff, 18);
-      if (effect.animationId > 0) this.playBattleAnimation(effect.animationId, point).catch(error => console.warn('MWGP battle animation failed', error));
     }
     // The animation's sheets load on first use (only the current map's event animations are preloaded).
     async playBattleAnimation(id, point) {
@@ -4495,27 +3665,6 @@ export async function startMwgPlayer(canvas, project) {
       if (!this.battleStage) return;   // the battle ended while the sheets loaded
       const y = animation.position === 3 ? game.height / 2 : animation.position === 2 ? point.feetY : animation.position === 0 ? point.feetY - point.height : point.y;
       await this.playAnimationAt({ animation: id, x: animation.position === 3 ? game.width / 2 : point.x, y, wait: false, parent: this.battleStage });
-    }
-    updateBattleFx(dt) {
-      const fx = this.battleFx;
-      if (!fx) return;
-      fx.stack.update(dt);
-      fx.motions = fx.motions.filter(motion => {
-        motion.t += dt;
-        const base = motion.sprite.fxBase || { x: motion.sprite.x, y: motion.sprite.y };
-        const done = motion.t >= motion.dur;
-        const k = Math.min(1, motion.t / motion.dur);
-        if (done) { motion.sprite.x = base.x; motion.sprite.y = base.y; return false; }
-        if (motion.kind === 'shake') motion.sprite.x = base.x + Math.sin(motion.t * 70) * motion.amp * (1 - k);
-        else motion.sprite.x = base.x + motion.dx * Math.sin(Math.PI * k);
-        return true;
-      });
-    }
-    // 233 Rotate Picture: Game_Picture.rotate(speed) turns the picture speed / 2 degrees every frame (60 per second),
-    // about its origin; a new Show Picture resets it (the sprite is recreated).
-    rotatePicture({ id, speed }) {
-      const sprite = this.picture(id);
-      if (sprite) sprite.pictureRotateSpeed = Number(speed) / 2 * 60 * Math.PI / 180;
     }
     // 285 Get Location Info, evaluated with Game_Map's own rules: terrainTag is the first non-zero flags>>12 from
     // the top layer down, tileId(x, y, z) reads one layer, regionId is layer 5, eventIdXy is the first event there.
@@ -4548,24 +3697,6 @@ export async function startMwgPlayer(canvas, project) {
       const pick = createPicker(request => this.presentDialogue(request), project.database?.system?.terms);
       const chosen = await pick('', owned.map(([id, count]) => ({ label: `${items[id]?.name || `#${id}`} ×${count}`, id: Number(id) })));
       state.game.setVariable(String(spec.variable), chosen?.id ?? 0);
-    }
-    // 340 Abort Battle and 334 Enemy Recover All (troop events only).
-    abortBattle() {
-      if (!this.battleControls?.abort) { this.unsupportedCommand('abortBattle', {}); return; }
-      this.battleControls.abort();
-    }
-    // 337 Show Battle Animation: drawn on each targeted enemy's sprite; the troop event does not wait for it.
-    enemyAnimation(spec) {
-      for (const enemy of this.battleEnemyTargets(spec, 'enemyAnimation')) {
-        const point = this.battlePointFor(enemy);
-        if (point && spec.animation > 0) this.playBattleAnimation(spec.animation, point).catch(error => console.warn('MWGP battle animation failed', error));
-      }
-    }
-    enemyRecoverAll(spec) {
-      for (const enemy of this.battleEnemyTargets(spec, 'enemyRecoverAll')) {
-        for (const state of [...(enemy.states || [])]) enemy.removeState?.(state.id);
-        enemy.hp = enemy.mhp; enemy.mp = enemy.mmp;
-      }
     }
     // Game_Party.maxBattleMembers: 4 in the engine; a project or plugin setting (`system.maxBattleMembers`) may raise it.
     maxBattleMembers() { return Math.max(1, Number(this.rpgExtra.system?.maxBattleMembers ?? project.database?.system?.maxBattleMembers ?? 4)); }
@@ -4606,26 +3737,6 @@ export async function startMwgPlayer(canvas, project) {
         item.sprite.destroy();
       }
     }
-    screenTint({ tone, duration, wait }) {
-      if (!this.screenEffects) return Promise.resolve();
-      const [red = 0, green = 0, blue = 0, gray = 0] = tone || [];
-      const value = { red: Number(red) || 0, green: Number(green) || 0, blue: Number(blue) || 0, gray: Number(gray) || 0 };
-      // mwg's ScreenEffects.tone applies the exact RGSS/MV tone (a per-channel offset plus a gray
-      // desaturation) as a live filter over the world layer, interpolated over the command's duration.
-      if (!value.red && !value.green && !value.blue && !value.gray) this.screenEffects.clearTone?.();
-      else if (typeof this.screenEffects.tone === 'function') this.screenEffects.tone(value, Math.max(0, Number(duration) || 0));
-      else this.screenEffects.setTone?.(value);
-      const seconds = Math.max(0, Number(duration) || 0);
-      return wait ? new Promise(resolve => setTimeout(resolve, seconds * 1000)) : Promise.resolve();
-    }
-    screenShake({ power, speed, duration, wait }) {
-      // mwg Camera.shake owns the offset; without a camera (pure-canvas path) the local jitter stays.
-      const seconds = Math.max(0, Number(duration) || 0);
-      const magnitude = Math.max(0, Number(power) || 0);
-      if (this.camera?.shake) this.camera.shake(magnitude, seconds);
-      else this.shake = { power: magnitude, speed: Number(speed || 5), until: Date.now() + seconds * 1000 };
-      return wait ? new Promise(resolve => setTimeout(resolve, seconds * 1000)) : Promise.resolve();
-    }
     // Event-script Ruby (XP/VX/Ace) that the converter transpiled to JS; see rgss-script.js.
     async runScript(script, state) {
       const result = await this.rgss.run(script, state, this.currentEvent);
@@ -4659,18 +3770,6 @@ export async function startMwgPlayer(canvas, project) {
       // MV script/plugin commands execute RPG Maker's own Ruby/JS context, which
       // a converted manifest cannot carry: warn loudly instead of pretending.
       console.warn(`MWGP ${kind} is not playable without RPG Maker and was skipped`, detail);
-    }
-    overlayTarget(target) {
-      // Origins ride the sprite's center-x/feet (natural sprite height, not
-      // one tile) so balloons and animations sit on tall characters' heads.
-      if (target === -1) {
-        if (!this.player || !this.mover) return null;
-        return { x: this.player.x + this.playerSize.w / 2, feetY: this.player.y + this.playerSize.h, h: this.playerSize.h };
-      }
-      const id = target === 0 && this.currentEvent ? this.currentEvent.id : target;
-      const item = (this.eventSprites || []).find(entry => String(entry.event.id) === String(id));
-      if (!item) return null;
-      return { x: item.sprite.x + item.w / 2, feetY: item.sprite.y + item.h, h: item.h };
     }
     showBalloon(command) {
       const origin = this.overlayTarget(command.target);
@@ -4769,33 +3868,6 @@ export async function startMwgPlayer(canvas, project) {
         anim.container.addChild(sprite);
       }
     }
-    updateOverlayAnims(dt) {
-      for (let index = this.overlayAnims.length - 1; index >= 0; index--) {
-        const anim = this.overlayAnims[index];
-        anim.elapsed += dt;
-        const frame = Math.min(anim.frameCount - 1, Math.floor(anim.elapsed * anim.fps));
-        if (frame !== anim.lastFrame) { anim.lastFrame = frame; this.drawOverlayFrame(anim, frame); }
-        if (anim.kind === 'balloon') anim.container.y -= (anim.rise * dt) / anim.duration;
-        if (anim.elapsed >= anim.duration) {
-          (anim.parent || this.overlayLayer).removeChild(anim.container);
-          anim.container.destroy({ children: true });
-          this.overlayAnims.splice(index, 1);
-          anim.resolve?.();
-        }
-      }
-    }
-    screenFade({ direction, duration }) {
-      if (!this.screenEffects) return Promise.resolve();
-      if (direction === 'out') this.screenEffects.fadeOut(duration, 0x000000);
-      else this.screenEffects.fadeIn(duration, 0x000000);
-      // MV always blocks the event until a screen fade completes.
-      return new Promise(resolve => setTimeout(resolve, duration * 1000));
-    }
-    screenFlash({ color, peak, duration, wait }) {
-      if (!this.screenEffects) return Promise.resolve();
-      this.screenEffects.flash(duration, color, peak);
-      return wait ? new Promise(resolve => setTimeout(resolve, duration * 1000)) : Promise.resolve();
-    }
     transfer(target, state) {
       const resolved = resolveTransferTarget(target, id => state?.game.variable(String(id)), project.maps);
       if (!resolved) {
@@ -4843,16 +3915,6 @@ export async function startMwgPlayer(canvas, project) {
       query.set('map', String(mapEntry.id)); query.set('x', String(this.mover.x)); query.set('y', String(this.mover.y)); query.set('tileset', String(target));
       switchMap(query);
       throw new ExitEventSignal();
-    }
-    // Save/load feedback is a title flash plus a console line: loud enough to
-    // tell a working key from a swallowed one, with no new UI primitives.
-    flashTitle(text) {
-      try {
-        const original = document.title;
-        document.title = text;
-        clearTimeout(this.titleTimer);
-        this.titleTimer = setTimeout(() => { document.title = original; }, 1500);
-      } catch { /* headless */ }
     }
     saveGame(slot = this.lastSlot || 1) {
       const key = `slot-${slot}`;
@@ -4982,6 +4044,7 @@ export async function startMwgPlayer(canvas, project) {
       this.windows?.destroy();
     }
   };
+  installMethods(PlayerScene.prototype, pictureMethods, maniacMethods, battleMethods, effectMethods);
   // What the scene cache needs to know about a built map. The class is reusable: entering it again only has to place the
   // player and start the events from their initial state; its atlases are freed when the cache lets it go.
   PlayerScene.cacheKey = `${Number(mapEntry.id)}:${params.has('tileset') ? params.get('tileset') : 'map'}`;
