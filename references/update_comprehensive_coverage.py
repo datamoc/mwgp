@@ -10,70 +10,39 @@ Enriches the compatibility database with:
 All previous assessments are preserved in assessment_history with reason and timestamp.
 """
 
-import datetime
 import hashlib
-import os
-import sqlite3
 import sys
+from pathlib import Path
 
-ROOT = os.path.dirname(os.path.abspath(__file__)) + '/..'
-DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'compatibilite.sqlite')
-TODAY = datetime.date.today().isoformat()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dbtools import RatingDb
 
-db = sqlite3.connect(DB)
-db.execute('PRAGMA foreign_keys=ON')
+rdb = RatingDb(sys.argv[1] if len(sys.argv) > 1 else None)
+db = rdb.db
+TODAY = rdb.today
+history_before = db.execute('SELECT COUNT(*) FROM assessment_history').fetchone()[0]
 
-
-def update_source_hashes():
-    sources = db.execute('SELECT id, path FROM sources').fetchall()
-    for sid, rel in sources:
-        full = os.path.join(ROOT, rel)
-        if os.path.isfile(full):
-            h = hashlib.sha256(open(full, 'rb').read()).hexdigest()
-            db.execute('UPDATE sources SET sha256=? WHERE id=?', (h, sid))
-    db.commit()
+for sid, rel in db.execute('SELECT id, path FROM sources').fetchall():
+    full = Path(__file__).resolve().parent.parent / rel
+    if full.is_file():
+        db.execute('UPDATE sources SET sha256=? WHERE id=?', (hashlib.sha256(full.read_bytes()).hexdigest(), sid))
+db.commit()
 
 
-update_source_hashes()
+def source_id(path):
+    return db.execute('SELECT id FROM sources WHERE path=?', (path,)).fetchone()[0]
 
-src_lcf = db.execute("SELECT id FROM sources WHERE path='tools/convert-lcf.mjs'").fetchone()[0]
-src_mv = db.execute("SELECT id FROM sources WHERE path='tools/convert-mv.js'").fetchone()[0]
-src_rgss = db.execute("SELECT id FROM sources WHERE path='tools/convert-rgss.js'").fetchone()[0]
-src_player = db.execute("SELECT id FROM sources WHERE path='src/player/player-core.js'").fetchone()[0]
-src_tests = db.execute("SELECT id FROM sources WHERE path='tools/test-smoke.mjs'").fetchone()[0]
-src_guide = db.execute("SELECT id FROM sources WHERE path='AGENTS.md'").fetchone()[0]
 
-history_count = 0
-assessments_updated = 0
+src_lcf = source_id('tools/convert-lcf.mjs')
+src_mv = source_id('tools/convert-mv.js')
+src_rgss = source_id('tools/convert-rgss.js')
+src_player = source_id('src/player/player-core.js')
+src_tests = source_id('tools/test-smoke.mjs')
+src_guide = source_id('AGENTS.md')
+
 items_added = 0
 mappings_added = 0
-
-
-def record_history(item_id, component, old_status, old_detail, old_source_id, old_assessed_at, reason):
-    global history_count
-    db.execute(
-        'INSERT INTO assessment_history(item_id, component, old_status, old_detail, old_source_id, old_assessed_at, changed_at, reason) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        (item_id, component, old_status, old_detail, old_source_id, old_assessed_at, TODAY, reason)
-    )
-    history_count += 1
-
-
-def set_assessment(item_id, component, new_status, detail, source_id, reason):
-    global assessments_updated
-    row = db.execute('SELECT status, detail, source_id, assessed_at FROM assessments WHERE item_id=? AND component=?', (item_id, component)).fetchone()
-    if row is None:
-        db.execute('INSERT INTO assessments(item_id, component, status, detail, source_id, assessed_at) VALUES (?, ?, ?, ?, ?, ?)',
-                   (item_id, component, new_status, detail, source_id, TODAY))
-        assessments_updated += 1
-        return
-    old_status, old_detail, old_src, old_at = row
-    if old_status == new_status and old_detail == detail and old_src == source_id:
-        return
-    record_history(item_id, component, old_status, old_detail, old_src, old_at, reason)
-    db.execute('UPDATE assessments SET status=?, detail=?, source_id=?, assessed_at=? WHERE item_id=? AND component=?',
-               (new_status, detail, source_id, TODAY, item_id, component))
-    assessments_updated += 1
+set_assessment = rdb.rate
 
 
 # ================================================================================================
@@ -864,8 +833,8 @@ for eng in ('mv', 'mz', 'xp', 'vx', 'ace'):
 db.commit()
 
 print(f"Items added: {items_added}")
-print(f"Assessments updated/inserted: {assessments_updated}")
-print(f"History entries recorded: {history_count}")
+print(f"Assessments updated/inserted: {rdb.changes}")
+print(f"History entries recorded: {db.execute('SELECT COUNT(*) FROM assessment_history').fetchone()[0] - history_before}")
 print(f"Command mappings added: {mappings_added}")
 print("Integrity check:", db.execute("PRAGMA integrity_check").fetchone()[0])
 db.close()
