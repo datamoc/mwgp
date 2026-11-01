@@ -832,7 +832,7 @@ state, compatibility diagnostics. It exists to eventually upstream those into `m
 shrink the workarounds in `player-core.js`. Check it before changing autotile/event-presentation
 code in `player-core.js`, and update it if a workaround is added or removed.
 
-### Vendored transpilers (`transpilers/`, gitignored)
+### Vendored transpilers (`transpilers/`)
 
 `transpilers/opal-master` and `transpilers/ruby2js-master` are full vendored copies of two
 Ruby-to-JS transpilers. `opal-master` is still unused. `ruby2js-master` is not: its self-hosted
@@ -855,10 +855,9 @@ cd transpilers/ruby2js-master
 BUNDLE_GEMFILE="$PWD/Gemfile" bundle exec ruby demo/selfhost/scripts/transpile_bundle.rb > demo/selfhost/ruby2js.js.new
 node --check demo/selfhost/ruby2js.js.new && mv demo/selfhost/ruby2js.js.new demo/selfhost/ruby2js.js
 ```
-**`transpilers/` is `.gitignore`d, so none of this is version-controlled** — these patches
-exist only on disk. Losing or resetting the directory silently loses them; there's no `git
-status` signal that they're gone. Worth resolving (un-ignore this fork, or extract the patches
-elsewhere) before relying on this further.
+**`transpilers/ruby2js-master` is version-controlled** (about 1,000 files, patches included: a change shows in `git status`), while `transpilers/opal-master`
+is `.gitignore`d and unused. The self-hosted bundle `demo/selfhost/ruby2js.js` is generated (about 18,000 lines): regenerate it with the command above rather than editing it, and
+leave `transpilers/` out of size or duplication audits (it is third-party code, not this project's).
 
 ## Adding support for a new MV event command
 
