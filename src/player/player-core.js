@@ -2,6 +2,8 @@
 import { AudioManager } from './audio-manager.js';
 import { assetUrl } from './asset-url.js';
 import { autotileDrawOps, autotileSource, buildAutotileSheet } from './autotile.js';
+import { characterCellIndex, characterDepth, characterGeometry, characterPixelSize, directionBit, passageAllowsStep } from './geometry.js';
+import { childBlocks, collectActorImageNames, collectAnimationSheetNames, collectMeNames, collectMusicNames, collectPictureNames, collectPortraitNames, collectRouteImageNames, collectSoundNames, collectVehicleImageNames } from './asset-names.js';
 import { createBattleEngine } from './battle-engine.js';
 import { chooseDirections, chooseRm2kDirections, DEFAULT_FREQUENCY, DEFAULT_SPEED, DIRECTION_STEPS, moveFrames, moveInterval, rm2kInterval, rm2kMoveFrames, rm2kStopFrames, stopFrames } from './event-movement.js';
 import { canEncounter, encounterProgress, encounterStepCount, followerStep, isDashing, moveSpeedFor, pickTroop } from './map-rules.js';
@@ -304,7 +306,7 @@ function virtualKeyCodes(vk) {
   return ({ 8: ['Backspace'], 9: ['Tab'], 13: ['Enter', 'NumpadEnter'], 16: ['ShiftLeft', 'ShiftRight'], 17: ['ControlLeft', 'ControlRight'], 18: ['AltLeft', 'AltRight'], 27: ['Escape'], 32: ['Space'], 33: ['PageUp'], 34: ['PageDown'], 35: ['End'], 36: ['Home'], 37: ['ArrowLeft'], 38: ['ArrowUp'], 39: ['ArrowRight'], 40: ['ArrowDown'], 45: ['Insert'], 46: ['Delete'] })[vk] || [];
 }
 
-export { autotileDrawOps, autotileSource };
+export { autotileDrawOps, autotileSource, characterCellIndex, characterDepth, characterGeometry, characterPixelSize, passageAllowsStep };
 
 export async function startMwgPlayer(canvas, project) {
   await loadPluginFiles(project);
@@ -5116,96 +5118,6 @@ function placeholderSheet() {
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="768" height="768">${cells}</svg>`)}`;
 }
 
-// Every place a command can contain nested command arrays — if/else branches, a loop body,
-// or a Show Choices command's per-choice/cancel branches — so asset collectors and
-// prepareEventCommands only need to know this shape once.
-function childBlocks(command) {
-  return [command.then, command.else, command.loop, ...(command.branches || []), command.cancelBranch,
-    ...Object.values(command.battle?.branches || {}), ...Object.values(command.inlineStory?.passages || {}), command.shop?.transaction, command.shop?.noTransaction, command.inn?.stay, command.inn?.noStay].filter(Boolean);
-}
-
-function collectRouteImageNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    if (command.routeImage?.image?.name) names.push(command.routeImage.image.name);
-    for (const block of childBlocks(command)) names.push(...collectRouteImageNames(block));
-  }
-  return names;
-}
-function collectActorImageNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    if (command.changeActorImages?.characterName) names.push(command.changeActorImages.characterName);
-    for (const block of childBlocks(command)) names.push(...collectActorImageNames(block));
-  }
-  return names;
-}
-function collectVehicleImageNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    const flag = command.systemFlag;
-    if (/^vehicleImage:[012]$/.test(String(flag?.key || '')) && flag.value?.name) names.push(flag.value.name);
-    for (const block of childBlocks(command)) names.push(...collectVehicleImageNames(block));
-  }
-  return names;
-}
-function collectPortraitNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    if (command.portrait?.name) names.push(command.portrait.name);
-    for (const block of childBlocks(command)) names.push(...collectPortraitNames(block));
-  }
-  return names;
-}
-
-function collectPictureNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    if (command.picture?.name) names.push(command.picture.name);
-    for (const block of childBlocks(command)) names.push(...collectPictureNames(block));
-  }
-  return names;
-}
-
-function collectSoundNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    if (command.sound?.name) names.push(command.sound.name);
-    for (const block of childBlocks(command)) names.push(...collectSoundNames(block));
-  }
-  return names;
-}
-
-function collectMusicNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    if (command.playBgm?.name) names.push({ dir: 'bgm', name: command.playBgm.name });
-    if (command.playBgs?.name) names.push({ dir: 'bgs', name: command.playBgs.name });
-    for (const block of childBlocks(command)) names.push(...collectMusicNames(block));
-  }
-  return names;
-}
-
-function collectAnimationSheetNames(commands, animations) {
-  const names = [];
-  for (const command of commands || []) {
-    const animation = animations?.[command.animation?.animation];
-    if (animation?.animation1Name) names.push(animation.animation1Name);
-    if (animation?.animation2Name) names.push(animation.animation2Name);
-    for (const block of childBlocks(command)) names.push(...collectAnimationSheetNames(block, animations));
-  }
-  return names;
-}
-
-function collectMeNames(commands) {
-  const names = [];
-  for (const command of commands || []) {
-    if (command.me?.name) names.push(command.me.name);
-    for (const block of childBlocks(command)) names.push(...collectMeNames(block));
-  }
-  return names;
-}
-
 // Party, gold and item/weapon/armor counts are player-held MWGP state, not
 // mwg GameState (switches/variables only). No starting party is known —
 // the manifest carries no System.json party — so it starts empty and only
@@ -5877,69 +5789,4 @@ function addCharacterAnimations(sprite, sheet, characterIndex, big) {
     sprite.add(`walk-${direction}`, [sheet.get(first), sheet.get(first + 1), sheet.get(first + 2)], { fps: 8 });
   }
   sprite.play('idle-down');
-}
-
-// Use a large separation between rows so the optional tie-breaker keeps the
-// player above an event standing on exactly the same tile, matching the stable
-// insertion order of the original map scene.
-export function characterDepth(y, tieBreaker = 0) {
-  return Number(y || 0) * 1000 + Number(tieBreaker || 0);
-}
-
-// Frame geometry for one character sheet, from the manifest's characterFrames
-// table (measured by the converter from the original PNG IHDR dimensions plus
-// the engine's `$`/`!` filename rule). Predates-the-table manifests fall back
-// to the filename rule with standard 48px cells. Pure so tests can pin it.
-export function characterGeometry(name, entry) {
-  if (entry && Number.isFinite(entry.fw) && Number.isFinite(entry.fh) && entry.fw > 0 && entry.fh > 0) {
-    return { ...(entry.format ? { format: entry.format } : {}), big: !!entry.big, object: !!entry.object, fw: entry.fw, fh: entry.fh };
-  }
-  const sign = String(name || '').match(/^[\!\$]+/)?.[0] || '';
-  return { big: sign.includes('$'), object: sign.includes('!'), fw: 48, fh: 48 };
-}
-
-// Cell index within the sheet, mirroring Sprite_Character's block/pattern
-// math (characterBlockX/Y + characterPatternX/Y). Pure so tests can pin it.
-export function characterCellIndex(geom, index, direction, pattern) {
-  if (geom.format === 'xp') {
-    const row = { 2: 0, 4: 1, 6: 2, 8: 3 }[direction] ?? 0;
-    return row * 4 + Math.min(3, pattern ?? 1);
-  }
-  if (geom.format === 'rm2k') {
-    const row = { 2: 0, 4: 1, 6: 2, 8: 3 }[direction] ?? 0;
-    const characterIndex = Number(index) || 0;
-    return (Math.floor(characterIndex / 4) * 4 + row) * 12 + (characterIndex % 4) * 3 + Math.min(2, pattern ?? 1);
-  }
-  const stride = geom.big ? 3 : 12;
-  const characterIndex = Number(index) || 0;
-  const base = geom.big ? 0 : (Math.floor(characterIndex / 4) * 4 * 12) + (characterIndex % 4) * 3;
-  const row = { 2: 0, 4: 1, 6: 2, 8: 3 }[direction] ?? 0;
-  return base + row * stride + Math.min(2, pattern ?? 1);
-}
-
-// On-screen pixel size plus the engine's upward shift (Game_CharacterBase
-// shiftY: 6px, or 0 for `!` object characters), at the tile grid's scale.
-export function characterPixelSize(geom, tileSize) {
-  const scale = tileSize / 48;
-  return { w: geom.fw * scale, h: geom.fh * scale, shift: (geom.object ? 0 : 6) * scale };
-}
-
-// RPG Maker's passage check walks visible tile layers from top to bottom. A
-// zero tile is empty and a star tile delegates to the layer below; the first
-// ordinary tile decides the direction. This is shared by MV and XP manifests.
-export function passageAllowsStep(tileIds, flags, bit) {
-  for (const tile of tileIds || []) {
-    if (!tile) continue;
-    const flag = flags?.[tile] ?? 0;
-    if ((flag & 0x10) !== 0) continue;
-    return (flag & bit) === 0;
-  }
-  return true;
-}
-
-function directionBit(dx, dy) {
-  if (dy > 0) return 0x01;
-  if (dx < 0) return 0x02;
-  if (dx > 0) return 0x04;
-  return 0x08;
 }
