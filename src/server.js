@@ -381,6 +381,21 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
     return res.end(await import('node:fs/promises').then(fs => fs.readFile(join(root, 'src', 'player', 'audio-manager.js'))));
   }
+  if (url.pathname === '/retro-audio.js') {
+    res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+    return res.end(await import('node:fs/promises').then(fs => fs.readFile(join(root, 'src', 'player', 'retro-audio.js'))));
+  }
+  if (url.pathname.startsWith('/retro-audio/')) {
+    // The optional @datamoc/mwg-retro-audio dist tree, so the browser can load its chip voices
+    // (PSGVoice) from /retro-audio/index.js; refused silently when the package is not installed.
+    const dist = join(root, 'node_modules', '@datamoc', 'mwg-retro-audio', 'dist');
+    let file;
+    try { file = decodeURIComponent(url.pathname.slice('/retro-audio/'.length)); } catch { return json(res, 400, { error: 'Bad path' }); }
+    const resolved = join(dist, file);
+    if (!resolved.startsWith(dist + sep) || !existsSync(resolved) || !statSync(resolved).isFile()) return json(res, 404, { error: 'Not found' });
+    res.writeHead(200, { 'content-type': resolved.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'application/octet-stream' });
+    return res.end(await import('node:fs/promises').then(fs => fs.readFile(resolved)));
+  }
   if (url.pathname === '/soundfont.sf2') {
     // Optional shared General MIDI SoundFont: only entries of soundfonts/vetted.json (licence and
     // ownership checked, see soundfonts/README.md). Games that ship their own are served from

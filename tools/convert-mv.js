@@ -96,7 +96,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
   const characterNames = new Set();
   const scriptSources = new Set();
   const pictureNames = new Set();
-  const foregroundNames = new Set();
+  const parallaxNames = new Set();
   const soundNames = new Set();
   const musicNames = new Set();
   const animationIds = new Set();
@@ -184,33 +184,8 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     return data;
   }
 
-  // Foreground.js (Sasuke KANNAZUKI, ed. Remtairy) draws an over-map tiling
-  // layer from the map note, the same way $dataMap.meta reads it: <fgName:name>
-  // with <fgLoopX/Y>, <fgSx/Sy> and an optional <fgSwitch:N> gate, plus a second
-  // _b-suffixed layer with its own gate (<fgSwitch_b:N>) and hide-switches
-  // (<fgNotSwitch_b(:2):N>). Stored on data.settings next to the XP converter's
-  // map settings so the player reads one shape.
-  function parseForegroundLayer(note, suffix, switchTags) {
-    const text = String(note || '');
-    const tag = name => { const match = new RegExp(`<${name}${suffix}:([^>]+)>`).exec(text); return match ? match[1].trim() : ''; };
-    const named = tagName => { const match = new RegExp(`<${tagName}:([^>]+)>`).exec(text); return match ? match[1].trim() : ''; };
-    const name = tag('fgName');
-    if (!name) return null;
-    const num = raw => { const value = Number(raw); return raw !== '' && Number.isFinite(value) ? value : 0; };
-    return {
-      name, zero: name.startsWith('!'),
-      loopX: text.includes(`<fgLoopX${suffix}:`), loopY: text.includes(`<fgLoopY${suffix}:`),
-      sx: num(tag('fgSx')), sy: num(tag('fgSy')), switch: num(named(switchTags.on)),
-      notSwitch: num(named(switchTags.off)), notSwitch2: num(named(switchTags.off2))
-    };
-  }
-  function parseForegroundNote(note) {
-    const primary = parseForegroundLayer(note, '', { on: 'fgSwitch', off: 'fgNotSwitch', off2: 'fgNotSwitch2' });
-    const secondary = parseForegroundLayer(note, '_b', { on: 'fgSwitch_b', off: 'fgNotSwitch_b', off2: 'fgNotSwitch_b2' });
-    if (!primary && !secondary) return null;
-    return { ...(primary ? { foreground: primary } : {}), ...(secondary ? { foregroundB: secondary } : {}) };
-  }
-
+  // A map's `note` is data for the *game's own plugins*, which run in the sandbox; nothing here
+  // reads a particular plugin's note tags (docs/removed-shims.md: Foreground.js was removed).
   const maps = [];
   const mapFiles = readdirSync(dataDir).filter(name => /^Map\d+\.json$/i.test(name)).sort();
   phase.end();
@@ -221,13 +196,8 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     if (engineKind === 'rpg-maker-mz') normalizeMZMapData(data);
     if (data.bgm?.name) musicNames.add(data.bgm.name);
     if (data.bgs?.name) musicNames.add(data.bgs.name);
-    // MV/MZ map parallax (map properties): the image is decoded from img/parallaxes like the foreground art.
-    if (data.parallaxName) foregroundNames.add(String(data.parallaxName));
-    const foreground = parseForegroundNote(data.note);
-    if (foreground) {
-      data.settings = { ...(data.settings || {}), ...foreground };
-      for (const layer of [foreground.foreground, foreground.foregroundB]) if (layer) foregroundNames.add(layer.name);
-    }
+    // MV/MZ map parallax (map properties): the image is decoded from img/parallaxes.
+    if (data.parallaxName) parallaxNames.add(String(data.parallaxName));
     for (const event of data.events || []) for (const page of event?.pages || []) for (const command of page.list || []) {
       commandCounts.set(command.code, (commandCounts.get(command.code) || 0) + 1);
       tallyPluginCommand(command);
@@ -278,10 +248,37 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     let route = null;
     if (type === 3) {
       const converted = convertCommands([{ code: 205, indent: 0, parameters: [0, page.moveRoute || { list: [], repeat: true }] }], { mapId, eventId });
-      const moves = Array.isArray(converted) ? converted.filter(command => command.move) : [];
-      if (moves.length === 1 && converted.length === 1) route = moves[0].move;
-      else if (converted.length) console.warn(`MWGP convert: custom movement route of ${mapId ? `map ${mapId} ` : ''}event ${eventId} has steps other than movement; only its first movement part runs`);
-      if (!route && moves.length) route = moves[0].move;
+      const list = Array.isArray(converted) ? converted : [];
+      const moves = list.filter(command => command.move);
+      // Keep movement and side effects in route order. The player splits these descriptors into
+      // route segments so appearance, options, switches, sounds, and movement run in sequence.
+      const routed = [];
+      let routedCommands = 0;
+      for (const command of list) {
+        if (command.move) { routed.push(...(command.move.steps || [])); routedCommands++; }
+        else if (command.wait !== undefined) { routed.push({ wait: command.wait }); routedCommands++; }
+        else if (command.turn !== undefined) { routed.push({ turn: command.turn && typeof command.turn === 'object' ? command.turn.direction : command.turn }); routedCommands++; }
+        else if (command.setTransparent !== undefined) {
+          // Transparency steps (39/40/42) inside a page route: the player applies the alpha between
+          // movement segments, like the engine's route does.
+          const value = command.setTransparent && typeof command.setTransparent === 'object' ? command.setTransparent.value : command.setTransparent;
+          routed.push({ transp: value }); routedCommands++;
+        }
+        else if (command.routeOption) { routed.push({ routeOption: command.routeOption }); routedCommands++; }
+        else if (command.routeThrough) { routed.push({ routeThrough: command.routeThrough }); routedCommands++; }
+        else if (command.routeImage) { routed.push({ routeImage: command.routeImage }); routedCommands++; }
+        else if (command.setSwitch !== undefined) { routed.push({ routeSwitch: { id: command.setSwitch, value: command.value } }); routedCommands++; }
+        else if (command.sound) { routed.push({ sound: command.sound }); routedCommands++; }
+      }
+      if (moves.length === 1 && list.length === 1) route = moves[0].move;
+      else if (routed.length) {
+        route = { target: moves[0]?.move?.target ?? 'self', steps: routed };
+        if (list.length !== routedCommands)
+          console.warn(`MWGP convert: custom movement route of ${mapId ? `map ${mapId} ` : ''}event ${eventId} has unsupported steps dropped; its mapped route steps still run`);
+      } else if (list.length) {
+        console.warn(`MWGP convert: custom movement route of ${mapId ? `map ${mapId} ` : ''}event ${eventId} has no routable step; it is skipped`);
+      }
+      if (!route && moves.length) route = { ...moves[0].move };
     }
     return { type, speed, frequency, ...options, ...(route ? { route } : {}) };
   }
@@ -791,8 +788,8 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
       return [{ weather: { type: String(type || 'none'), power: Number(power || 0), duration: Number(duration || 0) / 60, wait: wait === true } }];
     }
     if (command.code === 204) {
-      const [direction, distance, speed] = command.parameters || [];
-      return [{ scrollMap: { direction: Number(direction || 2), distance: Number(distance || 0), speed: Number(speed ?? 4) } }];
+      const [direction, distance, speed, wait] = command.parameters || [];
+      return [{ scrollMap: { direction: Number(direction || 2), distance: Number(distance || 0), speed: Number(speed ?? 4), ...(wait === true ? { wait: true } : {}) } }];
     }
     // 202 params are [vehicle, designation, map, x, y]. Vehicle ids follow
     // RPG Maker: 0 boat, 1 ship, 2 airship. Variable designation is preserved.
@@ -817,25 +814,28 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
       if (Number(designation || 0) !== 0) return [unsupportedCommand(Number(command.code), Number(designation), context)];
       return [{ relocate: { target: resolved, x: Number(a || 0), y: Number(b || 0), ...(facing ? { facing } : {}) } }];
     }
+    // MV's iterateActorEx takes [0 fixed | 1 variable, actor id or variable id]; a fixed id 0 is the entire party.
+    // The player's scope is 0 = entire party, 1 = one actor, 2 = actor read from a variable.
+    const actorScope = (kind, actor) => (Number(kind || 0) !== 0 ? 2 : Number(actor || 0) === 0 ? 0 : 1);
     // Actor commands address MV's iterateActorEx scope: 0 = entire party,
     // 1 = specific actor id, 2 = actor id read from a variable at runtime.
     if (command.code === 311) {
       const [scope, actor, operation, operandType, operand, allowDeath] = command.parameters || [];
       const amount = operandType === 0 ? Number(operand || 0) : { variable: String(operand ?? 0) };
-      return [{ changeHp: { scope: Number(scope || 0), actor: Number(actor || 0), amount, sign: Number(operation || 0) === 0 ? 1 : -1, allowDeath: allowDeath === true } }];
+      return [{ changeHp: { scope: actorScope(scope, actor), actor: Number(actor || 0), amount, sign: Number(operation || 0) === 0 ? 1 : -1, allowDeath: allowDeath === true } }];
     }
     if (command.code === 313) {
       const [scope, actor, mode, state] = command.parameters || [];
-      return [{ changeState: { scope: Number(scope || 0), actor: Number(actor || 0), add: Number(mode || 0) === 0, state: Number(state || 0) } }];
+      return [{ changeState: { scope: actorScope(scope, actor), actor: Number(actor || 0), add: Number(mode || 0) === 0, state: Number(state || 0) } }];
     }
     if (command.code === 314) {
       const [scope, actor] = command.parameters || [];
-      return [{ recoverAll: { scope: Number(scope || 0), actor: Number(actor || 0) } }];
+      return [{ recoverAll: { scope: actorScope(scope, actor), actor: Number(actor || 0) } }];
     }
     if (command.code === 316) {
       const [scope, actor, operation, operandType, operand, show] = command.parameters || [];
       const amount = operandType === 0 ? Number(operand || 0) : { variable: String(operand ?? 0) };
-      return [{ changeLevel: { scope: Number(scope || 0), actor: Number(actor || 0), amount, sign: Number(operation || 0) === 0 ? 1 : -1, show: show === true } }];
+      return [{ changeLevel: { scope: actorScope(scope, actor), actor: Number(actor || 0), amount, sign: Number(operation || 0) === 0 ? 1 : -1, show: show === true } }];
     }
     if (command.code === 321) {
       const [actor, classId, keepExp] = command.parameters || [];
@@ -843,7 +843,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     }
     if (command.code === 318) {
       const [scope, actor, mode, skill] = command.parameters || [];
-      return [{ changeSkill: { scope: Number(scope || 0), actor: Number(actor || 0), learn: Number(mode || 0) === 0, skill: Number(skill || 0) } }];
+      return [{ changeSkill: { scope: actorScope(scope, actor), actor: Number(actor || 0), learn: Number(mode || 0) === 0, skill: Number(skill || 0) } }];
     }
     if (command.code === 319) {
       const [actor, slot, item] = command.parameters || [];
@@ -872,7 +872,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
       const operation = p[2 + offset], operandType = p[3 + offset], operand = p[4 + offset];
       const amount = operandType === 0 ? Number(operand || 0) : { variable: String(operand ?? 0) };
       const stat = { 312: 'mp', 315: 'exp', 317: 'param', 326: 'tp' }[command.code];
-      return [{ changeActorStat: { stat, scope: Number(scope || 0), actor: Number(actor || 0), amount, sign: Number(operation || 0) === 0 ? 1 : -1, ...(stat === 'param' ? { param: Number(p[2] || 0) } : {}), ...(stat === 'exp' ? { show: p[5] === true } : {}) } }];
+      return [{ changeActorStat: { stat, scope: actorScope(scope, actor), actor: Number(actor || 0), amount, sign: Number(operation || 0) === 0 ? 1 : -1, ...(stat === 'param' ? { param: Number(p[2] || 0) } : {}), ...(stat === 'exp' ? { show: p[5] === true } : {}) } }];
     }
     // System toggles and settings that live on Game_System / Game_Map in the engine: 134 save, 135 menu,
     // 136 encounter, 137 formation access (0 disables), 216 followers (0 shows), 281 map name display (0 on),
@@ -986,7 +986,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     // 284 Change Parallax: [name, loop X, loop Y, scroll X, scroll Y]; an empty name hides it.
     if (command.code === 284) {
       const [name, loopX, loopY, sx, sy] = command.parameters || [];
-      if (name) foregroundNames.add(String(name));
+      if (name) parallaxNames.add(String(name));
       return [{ changeParallax: { name: String(name || ''), loopX: loopX === true, loopY: loopY === true, sx: Number(sx || 0), sy: Number(sy || 0) } }];
     }
     // 283 Change Battle Back: the two battleback images used by the next battles on this run.
@@ -1034,7 +1034,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     }
     if (command.code === 103) {
       const [variable, digits] = command.parameters || [];
-      return [{ inputNumber: { variable: String(variable ?? 0), digits: Number(digits || 1) } }];
+      return [{ inputNumber: { variable: String(variable ?? 0), digits: Math.max(1, Math.min(8, Math.trunc(Number(digits) || 1))) } }];
     }
     if (command.code === 201 && command.parameters?.[0] === 0) return [{ transfer: { mapId: command.parameters[1], x: command.parameters[2], y: command.parameters[3] } }];
     // Designation 1 reads map/x/y from variables at runtime (MV editor: "Designation
@@ -1286,6 +1286,9 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
   // slice and size sprites from this table instead of assuming 48.
   const playerSprite = database.actors?.[system.partyMembers?.[0]] ? { name: database.actors[system.partyMembers[0]].characterName, index: database.actors[system.partyMembers[0]].characterIndex } : null;
   if (playerSprite?.name) characterNames.add(playerSprite.name);
+  // Change Party Member can promote any database actor to leader/follower at
+  // runtime; preload their sheets with exact cell geometry for player refresh.
+  for (const actor of Object.values(database.actors || {})) if (actor?.characterName) characterNames.add(actor.characterName);
   const assetUsage = auditMvAssetUsage({ gameRoot, maps, system, database, commonEvents });
   logAssetUsage(assetUsage);
   const characterFrames = buildCharacterFrames(characterNames);
@@ -1324,7 +1327,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
   }
 
   await mkdir(join(output, 'data'), { recursive: true });
-  // Foreground art follows files actually present, so the validator's
+  // Parallax art follows files actually present, so the validator's
   // decoded-root check stays honest when the source folder is absent.
   // Window.png (192x192) is the skin of every window. It is decoded whenever the assets are (never turning an in-place
   // conversion into a decoded one), and the player applies it to the dialogue and menu windows.
@@ -1346,7 +1349,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     return { file, size: Number(system.advanced?.fontSize || 28), fallback: String(system.advanced?.fallbackFonts || 'sans-serif') };
   }
   const gameFont = decodedAssets ? findGameFont() : null;
-  const foregroundParallaxesAvailable = foregroundNames.size > 0 && (copyAssets || existsSync(join(gameRoot, 'img', 'parallaxes')));
+  const parallaxAssetsAvailable = parallaxNames.size > 0 && (copyAssets || existsSync(join(gameRoot, 'img', 'parallaxes')));
   // The plugin-command census (per family name) and its reach decide how codes 356/357 are rated: they are
   // the same uses counted twice, and the family report is the finer of the two, so the code is partial only
   // while some family is partial or unsupported, and supported once every counted family runs fully here.
@@ -1365,7 +1368,7 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
     display: { title: system.gameTitle || basename(source), width: pluginScreen?.width || system.advanced?.screenWidth || 816, height: pluginScreen?.height || system.advanced?.screenHeight || 624, ...(gameFont ? { font: { file: gameFont.file, family: 'GameFont', size: gameFont.size, fallback: gameFont.fallback } } : {}) },
     initialMapId: startMap?.id || null,
     player: startMap ? { mapId: startMap.id, x: startMap.id === system.startMapId ? system.startX : 1, y: startMap.id === system.startMapId ? system.startY : 1 } : null,
-    assets: { windowSkin: windowSkinAvailable, root: copyTilesets || copyCharacters || copyFaces || copyPictures || copyAudio || balloonUsed || animationSpriteNames.size || foregroundParallaxesAvailable ? 'assets' : gameRoot, kind: copyTilesets || copyCharacters || copyFaces || copyPictures || copyAudio || balloonUsed || animationSpriteNames.size || foregroundParallaxesAvailable ? 'decoded' : 'source', tilesets: copyTilesets, characters: copyCharacters, faces: copyFaces, pictures: copyPictures, audio: copyAudio, system: balloonUsed, animations: animationSpriteNames.size > 0, parallaxes: foregroundParallaxesAvailable, encryption: system.encryptionKey ? 'rpgm' : 'none' },
+    assets: { windowSkin: windowSkinAvailable, root: copyTilesets || copyCharacters || copyFaces || copyPictures || copyAudio || balloonUsed || animationSpriteNames.size || parallaxAssetsAvailable ? 'assets' : gameRoot, kind: copyTilesets || copyCharacters || copyFaces || copyPictures || copyAudio || balloonUsed || animationSpriteNames.size || parallaxAssetsAvailable ? 'decoded' : 'source', tilesets: copyTilesets, characters: copyCharacters, faces: copyFaces, pictures: copyPictures, audio: copyAudio, system: balloonUsed, animations: animationSpriteNames.size > 0, parallaxes: parallaxAssetsAvailable, encryption: system.encryptionKey ? 'rpgm' : 'none' },
     tilesets: database.tilesets,
     playerSprite,
     initialParty: Array.isArray(system.partyMembers) ? system.partyMembers.map(Number).filter(Number.isInteger) : [],
@@ -1405,9 +1408,9 @@ export async function convertMv(sourceArg, outputArg, flags = []) {
   if (balloonUsed && !copyAssets) await decodeTree(join(gameRoot, 'img', 'system'), join(output, 'assets', 'img', 'system'), system.encryptionKey);
   if (animationSpriteNames.size && !copyAssets) await decodeNamedTree(join(gameRoot, 'img', 'animations'), join(output, 'assets', 'img', 'animations'), animationSpriteNames, system.encryptionKey);
   if (copyPictures && !copyAssets) await decodeNamedTree(join(gameRoot, 'img', 'pictures'), join(output, 'assets', 'img', 'pictures'), pictureNames, system.encryptionKey);
-  // Foreground art lives in img/parallaxes; like balloon/system art it is small,
-  // so decode what the map notes reference even without a copy flag.
-  if (foregroundParallaxesAvailable && !copyAssets) await decodeNamedTree(join(gameRoot, 'img', 'parallaxes'), join(output, 'assets', 'img', 'parallaxes'), foregroundNames, system.encryptionKey);
+  // Parallax art lives in img/parallaxes; like balloon/system art it is small,
+  // so decode what the map properties and Change Parallax reference even without a copy flag.
+  if (parallaxAssetsAvailable && !copyAssets) await decodeNamedTree(join(gameRoot, 'img', 'parallaxes'), join(output, 'assets', 'img', 'parallaxes'), parallaxNames, system.encryptionKey);
   // Movies are plain files (no MV encryption) and play only when an event asks, so copy just those named.
   for (const level of [1, 2]) if (battlebackNames[level].size) await decodeNamedTree(join(gameRoot, 'img', `battlebacks${level}`), join(output, 'assets', 'img', `battlebacks${level}`), battlebackNames[level], system.encryptionKey);
   if (gameFont) {

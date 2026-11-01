@@ -48,15 +48,15 @@ if (project.source?.engine === 'rpg-maker-xp') {
 
 const allowed = new Set([
   'say', 'ask', 'inputNumber', 'inputName', 'messageOptions', 'battle', 'weather', 'gameOver', 'wait', 'setSwitch', 'setVariable', 'addVariable', 'modifyVariable', 'copyVariable', 'if', 'loop',
-  'breakLoop', 'exitEvent', 'commonEvent', 'move', 'transfer', 'picture', 'erasePicture', 'movePicture', 'tintPicture',
-  'balloon', 'animation', 'animationAt', 'shop', 'scroll', 'scrollMap', 'mapSettings', 'relocate', 'saveBgm', 'resumeBgm', 'me', 'menu', 'goto',
-  'changeHp', 'changeLevel', 'changeClass', 'vehicleLocation', 'enemyAppear', 'changeEnemyHp', 'changeEnemyMp', 'changeEnemyTp', 'changeEnemyState', 'enemyTransform', 'changeState', 'recoverAll', 'changeSkill', 'changeEquipment', 'changeProfile',
+  'breakLoop', 'exitEvent', 'commonEvent', 'commonEventVar', 'callEventPage', 'move', 'transfer', 'picture', 'erasePicture', 'movePicture', 'tintPicture',
+  'balloon', 'animation', 'animationAt', 'shop', 'inn', 'scroll', 'scrollMap', 'mapSettings', 'relocate', 'saveBgm', 'resumeBgm', 'me', 'menu', 'goto', 'movementAction',
+  'changeHp', 'maniacZoom', 'controlAtbGauge', 'controlBattleHook', 'controlMessageHook', 'battleOptions', 'atbGauge', 'getBattleInfo', 'editPicture', 'showStringPicture', 'controlString', 'rewriteMap', 'cloneMapEvent', 'pathfind', 'keyState', 'destroyMapEvent', 'getSaveInfo', 'waitForMovement', 'triggerEventAt', 'getGameInfo', 'getPictureInfo', 'changePictureId', 'saveSlot', 'loadSlot', 'mousePosition', 'substituteTile', 'setSwitchIndirect', 'simulatedAttack', 'changeLevel', 'changeClass', 'vehicleLocation', 'enemyAppear', 'enemyFlee', 'changeEnemyHp', 'changeEnemyMp', 'changeEnemyTp', 'changeEnemyState', 'enemyTransform', 'changeState', 'recoverAll', 'changeSkill', 'changeEquipment', 'changeProfile',
   'sound', 'turn',
   'screenFade', 'screenFlash', 'changeGold', 'changeItem', 'changeWeapon', 'changeArmor', 'changeParty',
   'setTransparent', 'routeThrough', 'routeImage', 'routeOption', 'eraseEvent', 'screenTint', 'screenShake', 'playBgm', 'fadeoutBgm', 'playBgs', 'fadeoutBgs',
   'stopSound', 'script', 'pluginCommand', 'unsupported',
   'systemFlag', 'gatherFollowers', 'changeActorStat', 'changeActorText', 'changeActorImages', 'timer', 'vehicleBoard', 'playMovie', 'forceAction', 'returnToTitle',
-  'changeTileset', 'changeParallax', 'enemyRecoverAll', 'enemyAnimation', 'haltMovement', 'abortBattle', 'selectItem', 'rotatePicture', 'locationInfo'
+  'changeTileset', 'changeParallax', 'enemyRecoverAll', 'enemyAnimation', 'haltMovement', 'keyInput', 'cameraLock', 'resetPan', 'flashSprite', 'inlineStory', 'abortBattle', 'selectItem', 'rotatePicture', 'locationInfo', 'swapEvents', 'animateVariable', 'drawTilePicture'
 ]);
 // Frame geometry the converter measured from the original character sheets
 // ($-prefix grid rule + PNG dimensions). Optional for older manifests; when
@@ -127,13 +127,49 @@ function validateCommands(commands, eventId, mapId) {
   for (const command of commands) {
     commandCount++;
     check(Object.keys(command).some(key => allowed.has(key)), `unsupported command in event ${eventId} on map ${mapId}`);
+    if (command.callEventPage !== undefined) {
+      const target = command.callEventPage || {};
+      const direct = target.eventIdVar === undefined && target.pageVar === undefined
+        && (target.eventId === 'self' || /^\d+$/.test(String(target.eventId)))
+        && Number.isInteger(Number(target.page)) && Number(target.page) > 0;
+      const indirect = /^\d+$/.test(String(target.eventIdVar)) && /^\d+$/.test(String(target.pageVar));
+      check(direct || indirect,
+      `callEventPage in event ${eventId} on map ${mapId} has an invalid target or page`);
+    }
+    if (command.commonEventVar !== undefined) {
+      const spec = command.commonEventVar || {};
+      check(/^\d+$/.test(String(spec.variable)) && (spec.indirect === undefined || typeof spec.indirect === 'boolean'),
+        `commonEventVar in event ${eventId} on map ${mapId} has an invalid variable reference`);
+    }
+    if (command.battleOptions?.commands !== undefined) {
+      check(typeof command.battleOptions.rowCommand === 'boolean', `battleOptions in event ${eventId} on map ${mapId} needs a rowCommand flag`);
+      for (const key of ['fight', 'auto', 'escape', 'win', 'lose']) check(typeof command.battleOptions.commands[key] === 'boolean', `battleOptions.${key} in event ${eventId} on map ${mapId} must be boolean`);
+    }
+    if (command.atbGauge !== undefined) {
+      const gauge = command.atbGauge;
+      check([0, 1, 2, 3, 4].includes(gauge.targetType) && [0, 1, 2].includes(gauge.operation) && [0, 1].includes(gauge.valueType), `atbGauge in event ${eventId} on map ${mapId} has invalid selectors`);
+      for (const operand of [gauge.target, gauge.value]) check(operand && (Number.isFinite(operand.value) || operand.variable !== undefined || operand.variableNumber !== undefined), `atbGauge in event ${eventId} on map ${mapId} has an invalid operand`);
+    }
+    if (command.movementAction !== undefined) {
+      check(typeof command.movementAction.action === 'string' && command.movementAction.target && (Number.isFinite(command.movementAction.target.value) || command.movementAction.target.variable !== undefined), `movementAction in event ${eventId} on map ${mapId} needs an action and target`);
+      if (command.movementAction.parameter !== undefined) check(Number.isFinite(command.movementAction.parameter.value) || command.movementAction.parameter.variable !== undefined, `movementAction in event ${eventId} on map ${mapId} has an invalid parameter`);
+    }
+    if (command.rewriteMap !== undefined) {
+      const operand = value => value && (Number.isFinite(value.value) || value.variable !== undefined || value.variableVariable !== undefined);
+      const rewrite = command.rewriteMap;
+      const legacy = Number.isInteger(rewrite.frame) && [rewrite.x, rewrite.y, rewrite.width, rewrite.height].every(Number.isFinite);
+      check([0, 1].includes(rewrite.layer) && (legacy || (['single', 'range'].includes(rewrite.tileMode)
+        && operand(rewrite.tile) && operand(rewrite.x) && operand(rewrite.y) && operand(rewrite.width) && operand(rewrite.height)
+        && (rewrite.frame === undefined || Number.isInteger(rewrite.frame))
+        && typeof rewrite.disableAutoTile === 'boolean')), `rewriteMap in event ${eventId} on map ${mapId} has invalid operands`);
+    }
     if (command.if) {
       check(command.if.switch !== undefined || command.if.variable !== undefined || command.if.script !== undefined
         || command.if.partyMember !== undefined || command.if.facing !== undefined || command.if.eventFacing !== undefined
         || command.if.gold !== undefined || command.if.item !== undefined || command.if.weapon !== undefined || command.if.armor !== undefined
         || command.if.actorName !== undefined || command.if.actorClass !== undefined || command.if.actorSkill !== undefined
         || command.if.actorWeapon !== undefined || command.if.actorArmor !== undefined || command.if.actorState !== undefined
-        || command.if.vehicle !== undefined || command.if.timer !== undefined || command.if.unsupported !== undefined,
+        || command.if.actorStat !== undefined || command.if.vehicle !== undefined || command.if.timer !== undefined || command.if.unsupported !== undefined,
         `if command in event ${eventId} on map ${mapId} has no supported condition`);
       if (command.if.operator) check(['eq', 'neq', 'gte', 'lte', 'gt', 'lt'].includes(command.if.operator),
         `if command in event ${eventId} on map ${mapId} has an invalid variable operator`);
@@ -170,28 +206,121 @@ function validateCommands(commands, eventId, mapId) {
       check(Array.isArray(command.shop?.goods) && command.shop.goods.length > 0, 'shop has no goods');
       for (const good of command.shop.goods || []) check(Number.isInteger(good?.kind) && good.kind >= 0 && good.kind <= 2 && Number.isInteger(good?.id) && good.id > 0, 'shop has an invalid good');
     }
+    if (command.swapEvents !== undefined) check(typeof command.swapEvents?.a === 'string' && typeof command.swapEvents?.b === 'string', `swapEvents in event ${eventId} on map ${mapId} needs string endpoints`);
     if (command.script !== undefined && command.js !== undefined) check(typeof command.js === 'string', `script in event ${eventId} on map ${mapId} has a non-string js`);
     if (command.changeLevel !== undefined) {
       check([0, 1, 2].includes(Number(command.changeLevel?.scope)), 'changeLevel has an invalid scope');
       check(Number.isFinite(Number(command.changeLevel?.amount)) || typeof command.changeLevel?.amount?.variable === 'string', 'changeLevel has an invalid amount');
     }
-    if (command.changeClass !== undefined) check(Number.isInteger(command.changeClass?.actor) && Number(command.changeClass.actor) > 0 && Number.isInteger(command.changeClass?.classId) && Number(command.changeClass.classId) > 0, 'changeClass has an invalid actor or class');
+    if (command.changeClass !== undefined) check((Number.isInteger(command.changeClass?.actor) && Number(command.changeClass.actor) > 0 || command.changeClass?.party === true || typeof command.changeClass?.actorVariable === 'string') && Number.isInteger(command.changeClass?.classId) && Number(command.changeClass.classId) > 0, 'changeClass has an invalid actor or class');
+    if (command.changeSkill !== undefined) check((Number.isInteger(command.changeSkill?.skill) && Number(command.changeSkill.skill) > 0 || typeof command.changeSkill?.skillVariable === 'string'), `skill in event ${eventId} on map ${mapId} needs a skill id or variable`);
     if (command.changeHp !== undefined) {
       check([0, 1, 2].includes(Number(command.changeHp?.scope)), 'changeHp has an invalid scope');
       check(Number.isFinite(Number(command.changeHp?.amount)) || typeof command.changeHp?.amount?.variable === 'string', 'changeHp has an invalid amount');
     }
     if (command.modifyVariable !== undefined) {
-      check(['set', 'add', 'subtract', 'multiply', 'divide', 'modulo'].includes(command.modifyVariable?.operation),
+      const variable = command.modifyVariable;
+      check(['set', 'add', 'subtract', 'multiply', 'divide', 'modulo', 'bitOr', 'bitAnd', 'bitXor', 'shiftLeft', 'shiftRight'].includes(variable?.operation),
         `modifyVariable in event ${eventId} on map ${mapId} has an invalid operation`);
-      const operand = command.modifyVariable?.operand;
-      if (operand?.gameData !== undefined) check(['itemCount', 'weaponCount', 'armorCount', 'playerX', 'playerY', 'partyMember', 'mapId', 'partySize', 'gold', 'steps', 'playtime', 'timer', 'saveCount', 'battleCount', 'winCount', 'escapeCount'].includes(operand.gameData?.kind),
+      check(variable?.semantics === undefined || variable.semantics === 'ruby',
+        `modifyVariable in event ${eventId} on map ${mapId} has invalid semantics`);
+      check(typeof variable?.target === 'string'
+        || /^\d+$/.test(String(variable?.targetVariable)) && Number(variable.targetVariable) > 0
+        || Array.isArray(variable?.targetRangeVariables) && variable.targetRangeVariables.length === 2
+          && variable.targetRangeVariables.every(id => /^\d+$/.test(String(id)) && Number(id) > 0)
+        || (Array.isArray(variable?.targetRange) && variable.targetRange.length === 2
+          && variable.targetRange.every(target => /^\d+$/.test(String(target)) && Number(target) > 0)
+          && Number(variable.targetRange[1]) >= Number(variable.targetRange[0])),
+        `modifyVariable in event ${eventId} on map ${mapId} needs a target or valid target range`);
+      const operand = variable?.operand;
+      if (operand?.variableVariable !== undefined) check(/^\d+$/.test(String(operand.variableVariable)),
+        `modifyVariable in event ${eventId} on map ${mapId} has an invalid indirect variable operand`);
+      if (operand?.switch !== undefined) check(/^\d+$/.test(String(operand.switch)) && (operand.indirect === undefined || typeof operand.indirect === 'boolean'),
+        `modifyVariable in event ${eventId} on map ${mapId} has an invalid switch operand`);
+      if (operand?.lcfRandom !== undefined) {
+        const validRandomValue = value => value && (Number.isFinite(value.value) || /^\d+$/.test(String(value.variable))
+          || /^\d+$/.test(String(value.variableVariable)) || /^\d+$/.test(String(value.switch)))
+          && (value.indirect === undefined || typeof value.indirect === 'boolean');
+        check(Array.isArray(operand.lcfRandom) && operand.lcfRandom.length === 2 && operand.lcfRandom.every(validRandomValue),
+          `modifyVariable in event ${eventId} on map ${mapId} has an invalid LCF random operand`);
+      }
+      if (operand?.lcfMath !== undefined) {
+        const math = operand.lcfMath || {};
+        const arities = { pow: 2, sqrt: 1, sin: 2, cos: 2, atan2: 2, min: 2, max: 2, abs: 1, binary: 2, ternary: 4, lerp: 4, arraySum: 2, arrayMin: 2, arrayMax: 2 };
+        const validValue = value => value && (Number.isFinite(value.value) || /^\d+$/.test(String(value.variable))
+          || /^\d+$/.test(String(value.variableVariable)) || /^\d+$/.test(String(value.switch)))
+          && (value.indirect === undefined || typeof value.indirect === 'boolean');
+        check(arities[math.kind] !== undefined && Array.isArray(math.args) && math.args.length === arities[math.kind]
+          && math.args.every(validValue) && (math.multiplier === undefined || Number.isFinite(math.multiplier))
+          && (math.kind === 'binary' ? Number.isInteger(math.operation) && math.operation >= 1 && math.operation <= 10
+            : math.kind === 'ternary' ? Number.isInteger(math.operation) && math.operation >= 0 && math.operation <= 5
+              : math.operation === undefined),
+        `modifyVariable in event ${eventId} on map ${mapId} has an invalid LCF math operand`);
+      }
+      if (operand?.lcfExpression !== undefined) {
+        const expressionValid = (node, depth = 0) => {
+          if (!node || typeof node !== 'object' || depth > 128) return false;
+          if (Number.isInteger(node.value)) return Object.keys(node).length === 1;
+          if ([8, 9, 13, 14].includes(node.ref)) return Object.keys(node).length === 2 && expressionValid(node.id, depth + 1);
+          if (Array.isArray(node.array)) return Object.keys(node).length === 1 && node.array.every(child => expressionValid(child, depth + 1));
+          const functionArities = { 0: 2, 1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 1, 7: 2, 8: 2, 9: 3, 10: 3, 11: 3, 12: 2, 13: 2, 14: 1, 15: 3, 16: 3, 17: 3, 18: 3, 19: 4, 20: 2, 21: 2, 22: 2 };
+          if (Number.isInteger(node.fn)) return Object.keys(node).length === 2 && functionArities[node.fn] === node.args?.length
+            && Array.isArray(node.args) && node.args.every(child => expressionValid(child, depth + 1));
+          const arity = node.op >= 24 && node.op <= 26 ? 1
+            : node.op >= 34 && node.op <= 44 ? 2
+              : node.op >= 48 && node.op <= 67 ? 2 : node.op === 72 ? 3 : 0;
+          return arity > 0 && Array.isArray(node.args) && node.args.length === arity
+            && node.args.every(child => expressionValid(child, depth + 1));
+        };
+        check(expressionValid(operand.lcfExpression),
+          `modifyVariable in event ${eventId} on map ${mapId} has an invalid Maniac expression`);
+      }
+      if (operand?.gameData !== undefined) check(['itemCount', 'weaponCount', 'armorCount', 'equippedItemCount', 'unifiedItemCount', 'playerX', 'playerY', 'event', 'partyMember', 'mapId', 'partySize', 'gold', 'steps', 'playtime', 'frameCount', 'systemDate', 'systemTime', 'midiTicks', 'timer', 'saveCount', 'battleCount', 'winCount', 'escapeCount', 'defeatCount', 'timer2', 'actor', 'enemy'].includes(operand.gameData?.kind),
         `modifyVariable in event ${eventId} on map ${mapId} has an invalid game-data kind`);
+      if (operand?.gameData?.kind === 'unifiedItemCount') {
+        const id = operand.gameData?.id;
+        const validId = typeof id === 'string' && /^\d+$/.test(id) || id && typeof id === 'object'
+          && (Number.isFinite(id.value) || /^\d+$/.test(String(id.variable)) || /^\d+$/.test(String(id.variableVariable))
+            || /^\d+$/.test(String(id.switch))) && (id.indirect === undefined || typeof id.indirect === 'boolean');
+        check(validId && typeof operand.gameData?.equipped === 'boolean',
+          `modifyVariable in event ${eventId} on map ${mapId} has an invalid unified-item query`);
+      }
+      if (operand?.gameData?.kind === 'equippedItemCount') check(/^\d+$/.test(String(operand.gameData?.id)),
+        `modifyVariable in event ${eventId} on map ${mapId} has an invalid equipped-item id`);
+      if (operand?.gameData?.kind === 'event') {
+        const id = operand.gameData?.id;
+        const validId = typeof id === 'string' && (id === 'player' || id === 'self' || /^\d+$/.test(id))
+          || id && typeof id === 'object' && (Number.isFinite(id.value) || /^\d+$/.test(String(id.variable))
+            || /^\d+$/.test(String(id.variableVariable)) || /^\d+$/.test(String(id.switch)))
+            && (id.indirect === undefined || typeof id.indirect === 'boolean');
+        check(validId && Number.isInteger(operand.gameData?.sub) && operand.gameData.sub >= 0 && operand.gameData.sub <= 5,
+          `modifyVariable in event ${eventId} on map ${mapId} has an invalid event game-data operand`);
+      }
+      if (operand?.gameData?.kind === 'actor') {
+        const actor = operand.gameData?.actor;
+        const validActor = typeof actor === 'string' && /^\d+$/.test(actor) || actor && typeof actor === 'object'
+          && (Number.isFinite(actor.value) || /^\d+$/.test(String(actor.variable)) || /^\d+$/.test(String(actor.variableVariable))
+            || /^\d+$/.test(String(actor.switch))) && (actor.indirect === undefined || typeof actor.indirect === 'boolean');
+        check(validActor && Number.isInteger(operand.gameData?.sub) && operand.gameData.sub >= 0 && operand.gameData.sub <= 17,
+          `modifyVariable in event ${eventId} on map ${mapId} has an invalid actor game-data operand`);
+      }
+      if (['enemy', 'partyActor'].includes(operand?.gameData?.kind)) {
+        const index = operand.gameData?.index;
+        const validIndex = Number.isInteger(index) && index >= 0 || index && typeof index === 'object'
+          && (Number.isFinite(index.value) || /^\d+$/.test(String(index.variable)) || /^\d+$/.test(String(index.variableVariable))
+            || /^\d+$/.test(String(index.switch)))
+          && (index.indirect === undefined || typeof index.indirect === 'boolean');
+        const maxSub = operand.gameData.kind === 'partyActor' ? 17 : operand.gameData.kind === 'enemy' ? 9 : 7;
+        check(validIndex && Number.isInteger(operand.gameData?.sub) && operand.gameData.sub >= 0 && operand.gameData.sub <= maxSub,
+          `modifyVariable in event ${eventId} on map ${mapId} has an invalid enemy game-data operand`);
+      }
       if (operand?.script !== undefined) check(typeof operand.script?.source === 'string',
         `modifyVariable in event ${eventId} on map ${mapId} has a script operand without a source string`);
     }
     if (command.unsupported !== undefined) check(Number.isInteger(command.unsupported?.code) && Number.isInteger(command.unsupported?.kind),
       `unsupported marker in event ${eventId} on map ${mapId} needs integer code and kind`);
     if (command.loop) validateCommands(command.loop, eventId, mapId);
+    for (const arm of [command.shop?.transaction, command.shop?.noTransaction, command.inn?.stay, command.inn?.noStay]) if (arm) validateCommands(arm, eventId, mapId);
     if (command.branches) {
       for (const branch of command.branches) validateCommands(branch || [], eventId, mapId);
       if (command.cancelBranch) validateCommands(command.cancelBranch, eventId, mapId);

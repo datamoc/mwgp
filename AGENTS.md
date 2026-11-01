@@ -18,6 +18,8 @@ simplest faithful route per engine:
   converter/player path described below. (`tools/build-web.js` with `--web` instead packages the game's
   original files into an uncompressed `.mkxpz` and runs them with the pinned mkxp-z libretro WebAssembly
   core; that output is not editable.)
+- **RPG Maker 2000/2003 → MWGP conversion** (`tools/convert-lcf.mjs`, `npm run convert:lcf`; `convert:auto` detects them by `RPG_RT.ldb`): the manifest path
+  only, there is no web build for them (see "RPG Maker 2000/2003 (LCF)" below).
 
 The MWGP path converts a project into a portable JSON manifest format called **MWGP** (`mwgp.json`), then plays that
 manifest in the browser against **`@datamoc/mwg`** (imported as `mwg`), an external
@@ -47,6 +49,12 @@ npm run plugins:coverage -- "RPGM_versions\<project>" [--md|--json]   # which pl
 npm run rgss:api -- "RPGM_versions/<project>/Game.exe" --out docs/rgss-api-xp.json        # RGSS class/method surface, from strings only
 npm run rgss:coverage -- "MWGP_versions/<project>/mwgp.json" --out docs/rgss-shim-coverage.md  # what the Ruby uses vs what the shim has
 npm run migrate:manifest -- "MWGP_versions/<project>/mwgp.json" "RPGM_versions/<project>"   # XP encounter fields into an old manifest, no reconversion
+npm run compat:review                                    # per-manifest compatibility banner review (weekly reconversion review, docs/play-checklist.md)
+npm run play:all -- [sourceDir] [--only <name>] [--maps N] [--steps N] [--seed N]   # convert every game under RPGM_versions/ and play it in real Chromium, judged against the original engine
+npm run export:converter | npm run export:studio        # developer packaging: the offline single-file browser converter / standalone Studio
+npm run test:converter-browser | test:rgss-screen | test:battle-engine | test:map-rules | test:studio | test:lcf   # the focused suites `npm test` chains
+node tools/exec-evidence.mjs [seconds] [--only <name>]  # which MWGP commands the local games really run (EXPLORE_MAPS / EXPLORE_SECONDS env), writes references/exec-evidence.json
+node tools/test-rm2k-image.mjs                          # BMP/XYZ -> PNG for RPG Maker 2000/2003 art (also in `npm test`)
 ```
 
 `rgss:api` reads the plain-text strings of a runtime binary (no disassembly). Pokemon Void's `RGSS104E.dll` is
@@ -93,6 +101,86 @@ the repo (e.g. under `/tmp`) — never committed, never deleted for the user, so
 past verification stays re-runnable without cluttering the project. A substantial
 inline or heredoc command is still a script: write it to a reusable file under
 `/tmp` before executing it instead of leaving it only in shell history.
+
+## Tool index (look here before writing a new script)
+
+Tools get forgotten between sessions: check this list, the `package.json` scripts and the header comment of each file before writing a new one.
+
+**Converters and the manifest.** `convert-mv.js` (MV/MZ), `convert-rgss.js` (XP/VX/Ace; `rgss-vx.mjs` and `rgss-ace.mjs` hold their command tables), `convert-lcf.mjs`
+(RPG Maker 2000/2003, see the LCF section), `convert-auto.js` (engine detection, parallel), `build-web.js` / `build-rgss.mjs` / `mkxp-core.mjs` (web builds),
+`progress.mjs` (`@@progress` bars), `converter-version.mjs` (the stamp is the `package.json` version; `LAST_OUTPUT_CHANGE` marks older manifests stale),
+`audio-index.mjs`, `mv-plugins.mjs` + `plugin-reach.mjs` + `plugin-capabilities.mjs` (which plugin code ships, what it reaches, which layers the player bypasses),
+`asset-usage.mjs` (static audit of referenced assets, independent of `--copy-assets`), `conversion-diagnostics.mjs` (classifies converter stderr: warnings versus defects),
+`migrate-manifest.mjs` (XP encounters into an old manifest), `validate-mwgp.js` (the `allowed` set of the command vocabulary), `lcf.mjs` + `lcf-operands.mjs` (the LCF reader and the shared Control Variables operands),
+`rm2k-image.mjs` (BMP/XYZ to PNG).
+
+**RGSS / Ruby.** `extract-rgssad.js` + `rgss-archive.mjs` (RGSSAD v1/v3, shared with the browser converter), `rgss-marshal.mjs`, `read-rgss-scripts.rb`, `rgss-scripts.mjs`,
+`rgss-library.mjs`, `rgss-snippet.mjs`, `transpile-ruby.mjs`, `transpile-rgss-scripts.mjs`, `bundle-rgss-scripts.mjs` (not used by the converter), `rgss-async.mjs`,
+`rgss-call-filter.mjs`, `rgss-block-arg.mjs`, `rgss-predicates.mjs`, `rgss-repair.mjs`, `rgss-initialize-alias.mjs`, `rgss-data.mjs`, `rgss-database.mjs`, `rgss-encounters.mjs`,
+`rgss-api-dump.mjs` + `rgss-coverage.mjs` (what the Ruby uses against what the shim has). They are described in "Event scripts" below.
+
+**Playing and checking in a browser.** `test-browser.mjs` (the harness: boot, save/load, audio, menu, battle; `--only`, `--maps [N]`, `--soak [s]`, `--soak-actions [N]`; `resume-log.mjs`
+resumes a maps sweep), `map-feature-checks.mjs` + `synthetic-mv-project.mjs` (a made-up MV project for encounters, dash, followers, weather, vehicles), `play-all.mjs`
+(convert and play everything), `exec-evidence.mjs` (below), `diag-sheets.mjs` (character and tile sheet geometry), `compat-review.mjs` (the weekly manifest review).
+
+**Studio and packaging.** `mwgp-studio.mjs` (`init|lift|publish|merge|compare|edit`), `export-browser-converter.mjs`, `export-standalone-studio.mjs` (single offline HTML files).
+
+**Tests.** `npm test` chains `test-rgss-screen`, `test-player-functions`, `test-retro-audio`, `test-lcf`, `test-rm2k-image` and `test-smoke`; the other suites run with their own `npm run test:*`.
+`test-smoke.mjs` covers the converters, the validator, the routing table of `prepareEventCommands`, the battle runner, and finally the browser harness; `test-lcf.mjs` the LCF reader on the installed projects and converted
+command streams; `test-rm2k-image.mjs`; `test-battle-engine.mjs` + `test-list-hook.mjs` (the game's own engine in battles and list hooks); `test-map-rules.mjs` + `test-weather.mjs` + `test-map-engine.mjs` +
+`test-migrate-manifest.mjs`; `test-event-movement.mjs`; `test-player-functions.mjs`; `test-retro-audio.mjs`; `test-rgss-screen.mjs`; `test-rgss-fixes.mjs`; `test-asset-usage.mjs`; `test-games.mjs` (the helper
+that finds the converted games for the others); `test-mwgp-studio.mjs` + `test-studio-code.mjs` + `test-studio-integration.mjs` + `test-studio-reconversion.mjs`; `test-browser-converter.mjs`. A change to the command
+vocabulary also needs a row in the routing table of `test-smoke.mjs`.
+
+### Verifying in a real browser (what a session needs to remember)
+
+Playwright is installed globally (`npm root -g`, also `%APPDATA%\npm\node_modules\playwright`), not in the repo, and its Chromium lives under
+`%LOCALAPPDATA%\ms-playwright\chromium-*\chrome-win\chrome.exe`; `tools/test-browser.mjs` and `tools/exec-evidence.mjs` show how to find both (launch with
+`--enable-unsafe-swiftshader --use-gl=angle`). Start a server on a spare port (`RPGM_PORT=4199 node src/server.js`; 4173 is `npm start`, 4199 the harness) and open
+`/player.html?id=<base64url(project folder name)>&skipTitle=1&map=<id>&x=<n>&y=<n>`. Everything is reachable from `globalThis.__MWG__.currentScene`: scene methods (`runEventAt`, `saveGame`, `loadGame`,
+`resolveEscapeCodes`, ...), `project` (the manifest), `rpgExtra` (party, inventory, `strings`, `system`), `gameState` (switches and variables), `camera`, `pictureSprites`, `eventSprites`,
+`battleActors` / `battleEnemies` during a battle. The scene works on its own copy of the map's events: read live events through `scene.eventSprites[i].event`, not
+`project.maps[].mwgEvents`. Probes stay outside the repo (see "Tooling discipline"); a command is only worth rating once it was run this way, with the console watched for errors.
+A full harness run can fail on a timeout when the machine is busy with other sessions (it did, with a different game each time): rerun the failing part with `--only <name>` before suspecting a regression,
+and use `MWGP_SMOKE_JOBS=2` for the 770 MB Theia project.
+
+`exec-evidence.mjs` is the evidence generator for the player: the player counts, in `globalThis.__MWGP_EXEC__` (only when a page sets it), each command it runs through one of its own handlers
+(`countExecutions` at the end of `prepareEventCommands`; commands that pass straight to mwg's `EventRunner` are not counted). The tool plays every converted game with a bot, then loads maps spread over the project and
+starts the events of each through `runEventAt`, harvests the counters across reloads and writes `references/exec-evidence.json`. A page error in a game disqualifies its commands.
+
+### The compatibility database (`references/compatibilite.sqlite`)
+
+An inventory of every event command (per engine), move command, MWGP command and functional area (the `rt:*` runtime behaviours too), each rated for `converter`, `player` and `pipeline` with a detail, a source file (with
+its hash) and a date; replaced ratings go to `assessment_history`. **SQLite is the reference file; DuckDB may read it, read-only, for analysis (decision D7, `references/README.md`)**; `references/compatibilite.sql` is a text dump.
+`references/README.md` (French) has the schema, the views and ready-made queries.
+
+Rules decided with the user, which the scripts below encode (do not undo them silently):
+- `unsupported` is a known gap and `unknown` must not remain. `partial` means "a path exists, not verified or not complete" and is the honest default. `supported` needs evidence: code plus a test, a real game's own
+  compatibility report, or an execution count in a real game. A command run only on the page or on made-up objects stays `partial`.
+- `not_applicable` is for what has no counterpart in a browser player (host files, the global save, JSON files, moving the pointer, the interpreter-flag toggles of another runtime) and for commands whose behaviour no
+  reference defines anywhere (EasyRPG 2050 and 2058 and Maniac 3027 are in that case: no handler in EasyRPG master, no documentation). The conversion still leaves a visible `unsupported` marker.
+- The pipeline never exceeds the weaker of its converter and player ratings (`not_applicable` is transparent).
+- Maniac Zoom (3032) follows an unmerged EasyRPG pull request (number 3499): rated `partial`, with its disputed points written in the detail.
+
+Scripts (idempotent unless noted; run them from the repo root with `python -I references/<script>.py`; they open the database directly):
+- `build_compatibility_db.py` creates the database from the sources and **refuses to overwrite an existing one: never run it**.
+- `dbtools.py` is the shared helper (`RatingDb`: `source`, `item`, `rate`, `update`, history kept with a reason; the database path is the first argument or `COMPAT_DB`, so a script can be tried on a copy). A new rating script imports it instead of copying the helpers.
+- Dated rating revisions: `update_compatibility_db.py`, `update_compatibility_db_lcf_batch2.py`, `update_compatibility_db_lcf_batch3.py`, `update_compatibility_db_lcf_batch4.py`, `update_comprehensive_coverage.py`, `update_compatibility_db_vx_lcf.py` (the VX/Ace, XP, LCF extension,
+  text-variable and battle ratings of 2026-11-01).
+- Inventory upkeep: `add_runtime_inventory.py` (the `rt:*` rows), `sync_vocabulary.py` (new MWGP commands), `audit_mwgp_shapes.py`, `assign_missing_sources.py`, `rate_route_options_supported.py`.
+- Pipeline: `assess_pipeline_db.py` derives it (`--replay` re-derives), `reconcile_pipeline_db.py` re-applies the two rules above.
+- Evidence: `promote_mapped_supported.py`; `promote_from_game_reports.py` (a converter cell becomes `supported` when every local game that uses the command reports it `supported` in its own `compatibility.commands`);
+  `promote_from_exec_evidence.py` (a player cell becomes `supported` after at least 3 runs without page error in `exec-evidence.json`, the pipeline follows when the converter agrees).
+
+Order after reconverting games or running the evidence tool: `promote_from_game_reports.py`, `promote_from_exec_evidence.py`, then `reconcile_pipeline_db.py`. After any `--replay` of `assess_pipeline_db.py`, run
+`update_compatibility_db_vx_lcf.py` and `reconcile_pipeline_db.py` again: other sessions' scripts overwrite ratings, so check the history table when a rating you set has moved.
+
+### Working next to other sessions
+
+Several agents (Claude, Codex, opencode) edit this tree at the same time. The `coord` CLI (`node C:/Users/miche/dev/coord/plugins/coord/client/cli.js`: `whoami`, `locks`, `poll`, `post`, `claim`) shows claims and
+messages; a session id expires, so run `whoami` again when a command answers `dead_session`. Never revert files you did not write. Read a shared script before running it: another session may have appended a block that
+undoes your rating. When a test fails in code you did not touch, find the owner's change first (`git diff -U0 <file>`) and tell them. The converter version is the `package.json` version: a change that alters existing
+manifests needs `LAST_OUTPUT_CHANGE` bumped, which marks every converted game stale.
 
 ## Where supporting material lives (`notes/` vs `docs/`)
 
@@ -217,7 +305,9 @@ skipped) and `returnToTitle` 354. Also `selectItem` 104, `rotatePicture` 233, `l
 rules), `abortBattle` 340 (`hooks.onControls.abort`, escape result), `enemyRecoverAll` 334, and 283 (a `systemFlag` battleback the
 battle stage reads). 337 draws no animation (battles have none). 282 Change Tileset (`changeTileset`) rebuilds the map with the new tileset through the transfer's save-and-reload (`&tileset=<id>`, kept in `rpgExtra.mapTilesets` for later transfers back); the scene cannot be rebuilt in place, so the asking event restarts from its first command once after the reload (asking for the tileset already in use is a no-op, which ends the restart). Every command code of the engine is now converted or documented partial.
 284 Change Parallax and the map's own parallax (properties: image, loop, scroll speed, '!' prefix) are rendered as a `TiledSprite` behind the tilemap
-(`installParallax`/`updateParallax`, `Game_Map.parallaxOx` maths shared with the foreground layer); the converter decodes the images from `img/parallaxes`.
+(`installParallax`/`updateParallax`, the `Game_Map.parallaxOx` maths in `tileOrigin`); the converter decodes the images from `img/parallaxes`. Map
+`note`s are kept as plain data for the game's own plugins to read in the sandbox — the converter no longer parses a plugin's note tags (the Foreground.js
+removal is archived in `docs/removed-shims.md`).
 Engine numbering for enemy commands is 331 HP, 332 MP, 333 State, 334 Recover All, 335 Appear, 336 Transform, 342 TP (the first
 converter had 333 as TP and 334 as a state change, and 322 as the profile; Karryn's Prison uses 333 x12 and 322 x37).
 
@@ -255,6 +345,10 @@ a framework (Pokémon Essentials, ...) or a third-party plugin, or read a plugin
 game needs beyond the stock engine comes from running its own code (Ruby library, plugin JS) or stays a loud gap.
 The shims removed under this rule, with what they did and which game relied on them, are archived in
 `docs/removed-shims.md`; reinstating one is the wrong fix.
+The point of the rule (the owner's words, 2026-11-01): no needless rewriting, and no pseudo-conversion where a *deus ex machina* — code written in advance for one given game — makes that game work instead of
+the converter doing it. A game must run because the converter and the player handle what its data and its own code say, never because a hand-written patch knows the game. A command code the engine itself defines
+(RPG Maker's own, EasyRPG's or the Maniac Patch's, as listed in liblcf's `EventCommand` enum) is not that: it is engine behaviour, handled for every game that uses it. Check any new code against the question "would this
+still be needed if the game had another name?".
 
 Self switches (MV's per-map-event 'A'-'D' switches) are not a separate vocabulary entry —
 they're folded into `setSwitch`/the `if` condition's `switch` key via a synthesized
@@ -272,7 +366,7 @@ command is added or changed:
    commands that require a scene/renderer callback or JS-level control flow mwg's fixed
    `EventRunner.step()` can't express on its own (`transfer`, `picture`, `erasePicture`,
    `movePicture`, `tintPicture`, `balloon`, `animation`, `scroll`, `scrollMap`,
-   `relocate`, `saveBgm`, `resumeBgm`, `me`, `menu`, `goto`,
+   `relocate`, `swapEvents`, `saveBgm`, `resumeBgm`, `me`, `menu` (`save`, `menu`, `load`), `goto`,
    `changeState`, `recoverAll`, `changeSkill`, `changeEquipment`, `changeProfile`,
    `sound`, `stopSound`, `playBgm`, `fadeoutBgm`, `playBgs`, `fadeoutBgs`, `turn`,
    `screenFade`, `screenFlash`, `screenTint`, `screenShake`, `changeGold`, `changeItem`,
@@ -336,7 +430,10 @@ manifest for `?id=`, then tries the real player and falls back on failure:
   destination starts building its map in the background); anything else is disposed with its autotile atlases. A class is
   reusable because `enterAt` places the player and gives the scene a fresh copy of the map's events. The library's `World`
   is not used: its factories are synchronous and a built scene captures its spawn point.
-  `F5`/`F9` save/load slot 1 the same way.
+  `F5`/`F9` save/load slot 1 the same way. Pictures ride on mwg's `PictureLayer` (the picture id is the layer
+  name): MV/MZ stack them by id (`zIndex = id`, as `Spriteset_Base`'s `Sprite_Picture(i)` slots do), XP/VX/Ace/2000–2003
+  keep show order, `tintPicture` sets `Picture.setTone` (the real colour-matrix tone, not a multiply wash), and the
+  Move/Tint tweens are two per-picture slots (`move`, `tone`) so one never undoes the other.
 - `src/player/fallback-core.js` (`MwgPlayer`) — a minimal `<canvas>` 2D fallback with no asset
   dependency (flat-colored tiles), used only when the Pixi/mwg 2D runtime is unavailable.
   It runs the converted event vocabulary through `Rpg.EventRunner` (native subset plus
@@ -521,6 +618,27 @@ the plugins no event reached: reconvert that game to pick them up.
 
 Browser checks: `tools/map-feature-checks.mjs` runs on a made-up project (`tools/synthetic-mv-project.mjs`) served from a
 temporary root by a second server, inside `tools/test-browser.mjs`. `MWGP_SMOKE_MAPFEATURES=0` skips it.
+
+### RPG Maker 2000/2003 (LCF)
+
+`tools/lcf.mjs` reads the binary LCF files (`RPG_RT.ldb` database, `RPG_RT.lmt` map tree, `MapXXXX.lmu` maps); `tools/convert-lcf.mjs` writes the MWGP manifest. Maps become MV-shaped six-layer data whose tile
+ids are chipset atlas frames (`src/player/chipset.js`, tile size 16; the 2003 atlas is composed client-side from the chipset image, drawn from `texture.source.resource`). The database maps onto MV-shaped tables, so
+the battle runner and the menu run unchanged. The local test projects are Shadow's Penance and Theia (both under `RPGM_versions/`).
+
+Things that cost a session each, now fixed (keep them in mind):
+- Move-route parameters of command 11330 are **BER integers spread over several parameters** (EasyRPG's `DecodeInt`): a switch id above 127 takes two (`135, 100` is 996). Reading them one by one desynchronised every route.
+- The art is `.bmp` or `.xyz` (palette images, entry 0 transparent): `tools/rm2k-image.mjs` turns them into PNGs on conversion (panoramas and titles stay opaque); the player asks for `<name>.png`.
+- Face sheets are 48 px cells (4x4), not 144 px (`faceCell` in `player-core.js`).
+- Database tables are indexed by id, like MV's (`database.actors[1]` is actor 1, index 0 is null): the LCF records come in file order, so `convert-lcf.mjs` places each one at its own id (`byId`). Left in file order the party leader, a troop's enemies and every item were the neighbouring record (the player reads `database.<table>[id]`), and `troopEvents` (keyed by id) disagreed with `troops`. `test-lcf.mjs` checks it.
+- Timer (10230) has three operations (set, start, stop) and a timer id; Control Switches can target a switch held in a variable (`setSwitchIndirect`).
+
+**Commands beyond RPG Maker's own** (EasyRPG extensions 2xxx, Maniac Patch 3xxx) were written from EasyRPG's interpreter (`game_interpreter*.cpp` of a local EasyRPG Player checkout; `notes/rpgmaker-docs/downloads/liblcf-eventcommand.h`
+only lists names and codes) and are all `partial`. They are the command codes of liblcf's `EventCommand` enum (engine commands of EasyRPG, or of the Maniac Patch): the owner confirmed (2026-11-01) that they do not break the rule against
+framework- or plugin-specific code, so they stay: **no local game uses them**, so none was run in a real Maniac or EasyRPG game. Each was checked on the page in Chromium with made-up or real-map data. The MWGP keys they emit:
+`saveSlot`, `loadSlot`, `mousePosition`, `getSaveInfo`, `getGameInfo`, `getPictureInfo`, `changePictureId`, `editPicture`, `showStringPicture`, `controlString` (string variables `t[n]`, kept in `rpgExtra.strings`, printed by
+the `\T[n]` message code), `getBattleInfo`, `controlAtbGauge` (orders the actions of a turn), `controlBattleHook` (only the "state added" hook runs), `battleOptions`, `triggerEventAt`, `waitForMovement`, `pathfind`,
+`cloneMapEvent`, `destroyMapEvent`, `keyState`, `rewriteMap`, `maniacZoom`, `substituteTile`, `simulatedAttack`, `enemyFlee`, `swapEvents`, `inn`, and `systemFlag` keys such as `maniacOption:<n>`, `teleportTarget:<map>` and
+`escapeTarget`. A new key goes through the usual four places (converter, `validate-mwgp.js`, `prepareEventCommands`, the routing table of `test-smoke.mjs`) and gets a row in `references/` (see the compatibility database above).
 
 ### Event scripts (Ruby in XP/VX/Ace events, JavaScript in MV/MZ events)
 

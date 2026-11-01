@@ -5,13 +5,18 @@
 import assert from 'node:assert/strict';
 import { runShop, sellPrice } from '../src/player/shop.js';
 import { runNumberInput, runNameInput, NAME_LETTERS } from '../src/player/entry.js';
-import { formatTimer, prepareEventCommands, routeSegments } from '../src/player/player-core.js';
+import { formatTimer, prepareEventCommands, routeSegments, resolveGameDataOperand, startingEquips } from '../src/player/player-core.js';
 import { createPicker } from '../src/player/battle.js';
 import { toneFilter, blendOperation } from '../src/player/rgss-screen.js';
 import { decodeEngineSave, convertEngineSave, lzDecompressFromBase64 } from '../src/player/save-import.js';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { convertAceDatabaseTables, convertVxDatabaseTables } from '../tools/rgss-database.mjs';
 import { createRgssRuntime, isGameSceneInstance } from '../src/player/rgss-script.js';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 let checks = 0;
 const eq = (a, b, m) => { assert.equal(a, b, m); checks++; };
@@ -76,14 +81,20 @@ const database = {
   eq(items[1] || 0, 0, 'unaffordable goods are not granted');
 }
 
-// ---- number entry: digit by digit, no prompt --------------------------------
+// ---- number entry: fixed-width, edited position by position, no prompt ------
 {
   const { present } = scriptedPresent([1, 2, 3]); // digits 1,2,3
   eq(await runNumberInput({ present, digits: 3, current: 0 }), 123, 'number entry composes digits');
 }
 {
-  const { present } = scriptedPresent([9, 'back', 4, 2]); // fix first digit, then finish
-  eq(await runNumberInput({ present, digits: 2, current: 0 }), 42, 'number entry can go back a digit');
+  // The current value fills the fixed-width field (Scene_NumberInput edits each
+  // position in place); there is no "go back a digit" step in the engine.
+  const { present } = scriptedPresent([4, 2]); // edit both digits of the current value
+  eq(await runNumberInput({ present, digits: 2, current: 40 }), 42, 'number entry edits the current value position by position');
+}
+{
+  const { present } = scriptedPresent([3, undefined]); // dismiss on the last digit
+  eq(await runNumberInput({ present, digits: 2, current: 7 }), 7, 'dismissing mid-entry keeps the original value');
 }
 {
   const { present } = scriptedPresent([]); // cancel at once keeps the current value
@@ -280,10 +291,158 @@ assert.match(toneFilter({ _red: 255, _green: 0, _blue: 0, _gray: 0 }), /brightne
   eq(isGameSceneInstance(null), false, 'null is not a scene');
   const runtime = createRgssRuntime({ rpgExtra: {}, project: { maps: [] } }, { mapId: 1 });
   eq(runtime.takeSceneRequest(), null, 'no scene requested at boot');
+  eq(runtime.introspect().warned.includes('$scene='), false, 'the boot scene marker raises no request warning');
+  eq(runtime.introspect().builtins.$scene.members.includes('spriteset'), true, 'the boot scene marker answers the spriteset stub games read');
   await runtime.run({ source: '$scene = Scene_Menu.new', js: '$scene = { main: async () => {} };' }, { game: null });
   const handed = runtime.takeSceneRequest();
   assert.ok(handed && typeof handed.main === 'function', 'script-assigned $scene is handed to the player'); checks++;
   eq(runtime.takeSceneRequest(), null, 'scene request is handed over once');
 }
 
-console.log(`player functions ok (${checks} checks): shop buy/sell, number/name entry, timer format, RGSS tone/blend, engine save import, Ace+VX database, command remember, async conditions, route script steps, game scene entry`);
+// ---- shop reports whether a trade happened (LCF shop Transaction arms) ----
+{
+  const goods = [{ kind: 0, id: 1, priceType: 0, price: 0 }];
+  const bought = scriptedPresent([0, 0, 1, 'back', 'back']); // Buy -> Potion -> quantity row "2" -> leave goods -> leave shop
+  eq(await runShop({ database, state: { gold: 300 }, items: {}, weapons: {}, armors: {}, goods, present: bought.present }), true, 'a purchase reports a trade');
+  const sold = scriptedPresent([1, 0, 0, 'back', 'back']); // Sell -> Potion -> quantity row "1" -> leave sell -> leave shop
+  const stall = { items: { 1: 2 }, weapons: {}, armors: {} };
+  eq(await runShop({ database, state: { gold: 200 }, ...stall, goods, present: sold.present }), true, 'a sale reports a trade');
+  eq(stall.items[1], 1, 'the sale moves one potion');
+  const browsed = scriptedPresent(['back']); // leave at the Buy/Sell/Leave menu
+  eq(await runShop({ database, state: { gold: 300 }, items: {}, weapons: {}, armors: {}, goods, present: browsed.present }), false, 'leaving without a trade reports none');
+  const poor = scriptedPresent([0, 'back', 'back']); // Buy -> leave goods -> leave shop
+  const poorState = { gold: 10 };
+  eq(await runShop({ database, state: poorState, items: {}, weapons: {}, armors: {}, goods, present: poor.present }), false, 'an unaffordable visit reports no trade');
+  eq(poorState.gold, 10, 'an unaffordable visit leaves gold untouched');
+}
+
+// ---- new LCF vocabulary routes to the scene ----------------------------------
+{
+  let routed = null;
+  const scene = {
+    swapEvents: spec => { routed = ['swap', spec]; },
+    promptLoadGame: () => { routed = ['load']; },
+    runBranch: async () => {},
+    unsupportedCommand: () => {},
+  };
+  const [swap] = prepareEventCommands([{ swapEvents: { a: 'player', b: '2' } }], scene);
+  await swap.call({});
+  deep(routed, ['swap', { a: 'player', b: '2' }], 'swapEvents dispatches to the scene');
+  const [load] = prepareEventCommands([{ menu: 'load' }], scene);
+  await load.call({});
+  deep(routed, ['load'], "menu 'load' opens the file window");
+}
+
+// ---- actor-stat game-data operands resolve through the scene --------------
+{
+  const read = (spec, context) => resolveGameDataOperand({}, context, spec);
+  deep(read({ kind: 'actor', actor: '7', sub: 5 }, { actorStat: (id, sub) => Number(id) * 100 + Number(sub) }), 705, 'actor operand dispatches through scene actorStat');
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args); };
+  eq(read({ kind: 'actor', actor: '7', sub: 0 }, {}), 0, 'actor operand without a resolver reads 0');
+  console.warn = origWarn;
+  eq(warnings.length, 1, 'actor operand without a resolver warns loudly');
+}
+
+// ---- second timer: operands read their own slot, ids route through ------
+{
+  const extra = { timer: { seconds: 30, working: true }, timer2: { seconds: 90, working: true }, defeatCount: 4 };
+  const read = spec => resolveGameDataOperand(extra, {}, spec);
+  eq(read({ kind: 'timer' }), 30, 'timer operand reads the first timer');
+  eq(read({ kind: 'timer2' }), 90, 'timer2 operand reads the second timer');
+  eq(read({ kind: 'defeatCount' }), 4, 'defeatCount operand reads losses');
+
+  let setSpec = null;
+  const scene = {
+    rpgExtra: { timer: { seconds: 10, working: true }, timer2: { seconds: 90, working: true } },
+    setTimer: spec => { setSpec = spec; },
+    runBranch: async ran => { scene.ran = ran; },
+  };
+  const [setSecond] = prepareEventCommands([{ timer: { id: 1, set: 60 } }], scene);
+  await setSecond.call({});
+  deep(setSpec, { id: 1, set: 60 }, 'timer id routes to setTimer');
+  const [branch] = prepareEventCommands([{ if: { timer: { seconds: 60, atLeast: true, id: 1 } }, then: [{ say: 'hi' }], else: [{ say: 'bye' }] }], scene);
+  await branch.call({});
+  eq(scene.ran?.[0]?.say, 'hi', 'timer condition with id 1 reads the second timer');
+  const [branchFirst] = prepareEventCommands([{ if: { timer: { seconds: 60, atLeast: true } }, then: [{ say: 'hi' }], else: [{ say: 'bye' }] }], scene);
+  await branchFirst.call({});
+  eq(scene.ran?.[0]?.say, 'bye', 'timer condition without id reads the first timer');
+}
+
+// ---- starting loadout seeds records; item branches count every store plus party-held gear ------
+{
+  deep(startingEquips({ equips: [11, 0, 23, 0, 0] }), { 1: { id: 11, kind: 'weapon' }, 3: { id: 23, kind: 'armor' } }, 'numeric loadout seeds weapon and armor slots');
+  deep(startingEquips({ equips: [{ etypeId: 1, equipmentId: 1 }] }), {}, 'object loadout seeds nothing');
+  deep(startingEquips({}), {}, 'missing loadout seeds nothing');
+
+  const scene = {
+    rpgExtra: {
+      items: {}, weapons: { 11: 1 }, armors: {},
+      party: [1, 2],
+      actors: { 1: { equips: { 1: { id: 23, kind: 'armor' } } }, 2: { equips: {} }, 9: { equips: { 1: { id: 77, kind: 'weapon' } } } },
+    },
+    runBranch: async ran => { scene.ran = ran; },
+  };
+  const run = async id => {
+    let took = '';
+    const probe = { ...scene, runBranch: async cmds => { took = cmds?.[0]?.say || ''; } };
+    const [branch] = prepareEventCommands([{ if: { item: id }, then: [{ say: 'hi' }], else: [{ say: 'bye' }] }], probe);
+    await branch.call({});
+    return took;
+  };
+  eq(await run(11), 'hi', 'weapon in the weapon store counts as having it');
+  eq(await run(23), 'hi', 'party-held equipment counts as having it');
+  eq(await run(77), 'bye', 'equipment on actors outside the party does not count');
+  eq(await run(404), 'bye', 'missing items take the else branch');
+}
+
+// ---- validator accepts the new LCF shapes on a synthetic manifest ---------
+{
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const commands = [
+    { swapEvents: { a: 'player', b: '2' } },
+    { menu: 'load' },
+    { menu: 'save' },
+    { returnToTitle: true },
+    { inn: { price: 100, innType: 0, stay: [{ say: 'rested' }], noStay: [{ say: 'maybe later' }] } },
+    { shop: { goods: [{ kind: 0, id: 1 }], purchaseOnly: false, transaction: [{ say: 'thanks' }], noTransaction: [{ say: 'browsed' }] } },
+    { systemFlag: { key: 'atbMode', value: 'toggle' } },
+    { enemyAnimation: { index: -1, animation: 3 } },
+    { if: { switch: '1', equals: true }, then: [], else: [] },
+    { changeSkill: { scope: 1, actor: 2, learn: true, skillVariable: '7' } },
+    { changeSkill: { scope: 0, actor: 0, learn: false, skill: 5 } },
+    { changeClass: { party: true, classId: 3, keepExp: true } },
+    { changeClass: { actorVariable: '4', classId: 2, keepExp: false } },
+    { changeClass: { actor: 1, classId: 2, keepExp: true } },
+    { modifyVariable: { target: '5', operation: 'set', operand: { gameData: { kind: 'actor', actor: '7', sub: 5 } } } },
+    { modifyVariable: { target: '6', operation: 'add', operand: { gameData: { kind: 'timer2' } } } },
+    { modifyVariable: { target: '7', operation: 'set', operand: { gameData: { kind: 'defeatCount' } } } },
+  ];
+  const manifest = {
+    format: 'MWGP', version: 1, assets: {},
+    maps: [{ id: 1, tilesetId: 0, data: { width: 1, height: 1, data: [0, 0, 0, 0, 0, 0] }, mwgEvents: [{ id: 1, x: 0, y: 0, pages: [{ commands }] }] }],
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'mwgp-validate-'));
+  const file = join(dir, 'mwgp.json');
+  writeFileSync(file, JSON.stringify(manifest));
+  execFileSync(process.execPath, [join(root, 'tools', 'validate-mwgp.js'), file], { stdio: 'pipe' });
+  checks++;
+  const bad = structuredClone(manifest);
+  bad.maps[0].mwgEvents[0].pages[0].commands = [{ swapEvents: { a: 'player' } }];
+  writeFileSync(file, JSON.stringify(bad));
+  assert.throws(() => execFileSync(process.execPath, [join(root, 'tools', 'validate-mwgp.js'), file], { stdio: 'pipe' }), 'malformed swapEvents fails validation');
+  checks++;
+  const badSkill = structuredClone(manifest);
+  badSkill.maps[0].mwgEvents[0].pages[0].commands = [{ changeSkill: { scope: 1, actor: 2, learn: true } }];
+  writeFileSync(file, JSON.stringify(badSkill));
+  assert.throws(() => execFileSync(process.execPath, [join(root, 'tools', 'validate-mwgp.js'), file], { stdio: 'pipe' }), 'skill with no id or variable fails validation');
+  checks++;
+  const badClass = structuredClone(manifest);
+  badClass.maps[0].mwgEvents[0].pages[0].commands = [{ changeClass: { classId: 2 } }];
+  writeFileSync(file, JSON.stringify(badClass));
+  assert.throws(() => execFileSync(process.execPath, [join(root, 'tools', 'validate-mwgp.js'), file], { stdio: 'pipe' }), 'class with no target fails validation');
+  checks++;
+}
+
+console.log(`player functions ok (${checks} checks): shop buy/sell, number/name entry, timer format, RGSS tone/blend, engine save import, Ace+VX database, command remember, async conditions, route script steps, game scene entry, shop trade flag, LCF dispatch, actor operands, second timer, item totals, manifest validator`);

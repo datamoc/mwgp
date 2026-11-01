@@ -3,28 +3,24 @@
 // draws, instead of a browser prompt() that leaves the game. Both run over
 // the same dialogue seam as battles and menus (`present({ text, choices })`,
 // paged by createPicker), so they are deterministic and testable.
-//
-// Cancelling at the first step keeps the current value, as the engine's
-// cancel does; cancelling later steps back one digit / returns to editing.
 import { createPicker } from './battle.js';
 
 export const NAME_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ';
 
-// Scene_NumberInput: one digit at a time, most significant first.
+// Scene_NumberInput edits a fixed-width value from the most significant digit.
 export async function runNumberInput({ present, digits = 1, current = 0, terms } = {}) {
   const pick = createPicker(present, terms);
-  const count = Math.max(1, Math.min(9, Math.trunc(Number(digits)) || 1));
-  const chosen = [];
+  const count = Math.max(1, Math.min(8, Math.trunc(Number(digits)) || 1));
+  const maximum = 10 ** count - 1;
+  const initial = Math.max(0, Math.min(maximum, Math.trunc(Number(current)) || 0));
+  const chosen = String(initial).padStart(count, '0').split('').map(Number);
   const rows = Array.from({ length: 10 }, (_, digit) => ({ label: String(digit), digit }));
-  while (chosen.length < count) {
-    const shown = chosen.join('').padEnd(count, '_');
-    const entry = await pick(`Number: ${shown}`, rows);
-    if (!entry) {
-      if (!chosen.length) return Math.max(0, Math.trunc(Number(current)) || 0);
-      chosen.pop();
-      continue;
-    }
-    chosen.push(entry.digit);
+  for (let position = 0; position < count; position++) {
+    const entry = await pick(`Number: ${chosen.join('')}`, rows, { back: false, initial: chosen[position] });
+    // Number input has no cancel handler in the engine; a closed dialogue
+    // seam is the player's explicit dismissal, so keep the original value.
+    if (!entry) return initial;
+    chosen[position] = entry.digit;
   }
   return Number(chosen.join('')) || 0;
 }

@@ -52,8 +52,9 @@ export async function recompileScripts(manifest, base) {
   if (library.methods) setKnownMethods([...library.methods, ...library.methods.map(name => `${name}?`), ...library.methods.map(name => `${name}!`)]);
 
   const compiled = stale.map(entry => ({ entry, result: transpileSnippet(rubyOf(entry.node), kindOf(entry.node)) }));
-  // Statement scripts that wait on frames become async, like at conversion; conditions stay synchronous.
-  const toLift = compiled.filter(item => !item.result.error && kindOf(item.entry.node) === 'call');
+  // Scripts that wait on frames become async, like at conversion (the converter lifts Call Script and Conditional Branch
+  // script snippets alike; a condition that awaits runs as an async body with its context restored).
+  const toLift = compiled.filter(item => !item.result.error);
   let lifted = [];
   if (toLift.length) {
     const { liftBlocking } = await import(`${toolsUrl}rgss-async.mjs`);

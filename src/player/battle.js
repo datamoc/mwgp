@@ -79,12 +79,16 @@ class Battler {
     this.kind = kind;            // 'actor' | 'enemy'
     this.source = source;        // actor or enemy database entry
     this.index = index;
+    this.battleTurn = 0;
     this.states = [];            // [{ id, turns }]
     this.buffs = new Array(8).fill(0);
     this.buffTurns = new Array(8).fill(0);
     this.guarding = false;
     this.appeared = true;
     this.escaped = false;
+    // Maniac 3010 addresses this 0..300000 ATB meter during a battle. The turn runner
+    // uses it to break action-order ties, and raises it between rounds from agility.
+    this.atbGauge = 0;
   }
   get isActor() { return this.kind === 'actor'; }
   get name() { return this.source.name || (this.isActor ? 'Actor' : 'Enemy'); }
@@ -154,6 +158,7 @@ class Battler {
       const min = Number(state.minTurns || 0), max = Number(state.maxTurns || min);
       this.states.push({ id, turns: state.autoRemovalTiming ? min + Math.floor(this.battle.rng() * (max - min + 1)) : 0 });
     } else this.states.find(entry => entry.id === id).turns = Math.max(this.states.find(entry => entry.id === id).turns, Number(state.minTurns || 0));
+    this.battle.stateEvents?.push({ enemy: !this.isActor, index: this.index, id });   // handed to hooks.maniacHook('setState') between actions
     return true;
   }
   removeState(id) {
@@ -172,6 +177,7 @@ class Battler {
   addBuff(id, turns = 5) { this.buffs[id] = clamp(this.buffs[id] + 1, -2, 2); this.buffTurns[id] = turns; }
   addDebuff(id, turns = 5) { this.buffs[id] = clamp(this.buffs[id] - 1, -2, 2); this.buffTurns[id] = turns; }
   removeBuff(id) { this.buffs[id] = 0; this.buffTurns[id] = 0; }
+  removeAllBuffs() { this.buffs.fill(0); this.buffTurns.fill(0); }
   agilityForOrder() { return this.agi; }
 }
 
@@ -213,7 +219,7 @@ export class ActorBattler extends Battler {
     return list.filter(Boolean);
   }
   paramBase(id) { return actorParamBase(this.source, this.klass, id, this.level); }
-  paramPlus(id) { return this.equipItems().reduce((sum, item) => sum + Number(item.params?.[id] || 0), 0); }
+  paramPlus(id) { return Number(this.record.paramBonus?.[id] || 0) + this.equipItems().reduce((sum, item) => sum + Number(item.params?.[id] || 0), 0); }
   skills() {
     const learned = new Set([...(this.klass?.learnings || []).filter(entry => entry.level <= this.level).map(entry => entry.skillId), ...(this.record.skills || []), ...this.traits(43).map(trait => trait.dataId)]);
     learned.delete(attackSkillId(this.db)); learned.delete(guardSkillId(this.db));
@@ -289,14 +295,29 @@ export function createRules({ database, rng, variable, message, basic }) {
       switch (effect.code) {
         case 11: { const amount = Math.floor((target.mhp * effect.value1 + effect.value2) * target.rec * (subject.pha ?? 1)); if (amount) { target.gainHp(amount); log.push(format(message(target.isActor ? 'actorRecovery' : 'enemyRecovery'), target.name, basic(2), amount)); } break; }
         case 12: { const amount = Math.floor((target.mmp * effect.value1 + effect.value2) * target.rec * (subject.pha ?? 1)); if (amount) { target.gainMp(amount); log.push(format(message(target.isActor ? 'actorRecovery' : 'enemyRecovery'), target.name, basic(4), amount)); } break; }
+        case 13: { const amount = Math.floor(Number(effect.value1) || 0); if (amount) { target.gainSilentTp(amount); log.push(format(message(target.isActor ? 'actorGain' : 'enemyGain'), target.name, basic(6), amount)); } break; }
+        case 14: { const amount = Math.floor(Number(effect.value1) || 0); if (amount) { target.gainSilentTp(-amount); log.push(format(message(target.isActor ? 'actorLoss' : 'enemyLoss'), target.name, basic(6), amount)); } break; }
         case 21: { const id = effect.dataId || 0; if (id > 0 && target.addState(id, effect.value1)) { const state = database.states?.[id]; log.push(`${target.name}${target.isActor ? state?.message1 || '' : state?.message2 || ''}`); } break; }
         case 22: if (target.removeState(effect.dataId)) log.push(`${target.name}${database.states?.[effect.dataId]?.message4 || ''}`); break;
         case 31: target.addBuff(effect.dataId, effect.value1 || 5); break;
         case 32: target.addDebuff(effect.dataId, effect.value1 || 5); break;
-        case 33: case 34: target.removeBuff(effect.dataId); break;
+        case 33: target.removeBuff(effect.dataId); break;
+        case 34: target.removeAllBuffs(); break;
         case 41: if (!target.isActor) { target.escaped = true; log.push(format(message('escapeStart'), target.name)); } break;
+        case 42: {
+          // Grow: a permanent parameter bonus (the engine's grow(dataId, value1)); kept on the
+          // actor record so it survives the battle and the save.
+          const param = Number(effect.dataId) || 0;
+          const bonus = Math.trunc(Number(effect.value1) || 0);
+          if (target.isActor && bonus) {
+            const record = target.record;
+            record.paramBonus ||= new Array(8).fill(0);
+            record.paramBonus[param] = Number(record.paramBonus[param] || 0) + bonus;
+          }
+          break;
+        }
         case 43: if (target.isActor && !(target.record.skills || []).includes(effect.dataId)) { (target.record.skills ||= []).push(effect.dataId); log.push(format(message('obtainSkill'), database.skills?.[effect.dataId]?.name || '')); } break;
-        default: break;   // TP, grow, common event: not modelled
+        default: break;   // common event (44) is reserved by the scene through hooks.commonEvent
       }
     }
   };
@@ -347,7 +368,7 @@ export function partyAbilities(database, records, partyIds) {
 }
 
 export async function runBattle(options) {
-  const { database, troopId, party: partyIds, records, items = {}, present, rng = Math.random, tpRandom = Math.random, formation = 'default', variable = () => 0, canEscape = true, canLose = false, encounter = false, commandRemember = false, hooks = {} } = options;
+  const { database, troopId, party: partyIds, records, items = {}, present, rng = Math.random, tpRandom = Math.random, formation = 'default', variable = () => 0, canEscape = true, canLose = false, encounter = false, commandRemember = false, atbMode = false, hooks = {} } = options;
   const { terms, message, basic } = battleText(database);
   const battle = { database, rng, variable, terms, items };
   const troop = database.troops?.[troopId];
@@ -464,7 +485,7 @@ export async function runBattle(options) {
     if (target.dead) log.push(`${target.name}${target.isActor ? database.states?.[DEATH_STATE]?.message1 || ' collapses!' : database.states?.[DEATH_STATE]?.message2 || ' is defeated!'}`);
   };
 
-  const useItem = async (subject, item, chosenTarget, { consumeItem = false } = {}) => {
+  const useItem = async (subject, item, chosenTarget, { consumeItem = false, repeatMultiplier = 1 } = {}) => {
     const log = [];
     const isSkill = !consumeItem;
     log.push(item.message1 ? format(item.message1, subject.name, item.name) : format(isSkill ? (terms.messages?.useSkill || '%1 uses %2!') : '%1 uses %2!', subject.name, item.name));
@@ -472,7 +493,7 @@ export async function runBattle(options) {
     const targets = scopeTargets(subject, item, chosenTarget);
     hooks.onUse?.({ subject, item, targets, isItem: consumeItem });
     if (!targets.length) { if (Number(item.scope) !== 0) log.push(format(message('actionFailure'), subject.name)); await say(log.filter(line => line.trim() && line.trim() !== subject.name)); return; }
-    const repeats = Math.max(1, Number(item.repeats || 1));
+    const repeats = Math.max(1, Number(item.repeats || 1)) * Math.max(1, Math.trunc(Number(repeatMultiplier) || 1));
     for (let time = 0; time < repeats; time++) {
       for (const target of targets) {
         if (Number(item.scope) < 7 && !target.alive) continue;
@@ -499,6 +520,11 @@ export async function runBattle(options) {
         applyTo(subject, real, item, log);
       }
     }
+    // Effect 44 (Common Event): the scene runs the reserved common event after the action
+    // (Game_Action reserves it; the runner stays pure and defers to the injected hook).
+    for (const eventId of new Set((item.effects || []).filter(e => e?.code === 44 && Number(e.dataId) > 0).map(e => Number(e.dataId)))) {
+      await hooks.commonEvent?.(eventId);
+    }
     await say(log);
   };
 
@@ -511,25 +537,46 @@ export async function runBattle(options) {
   const rememberedCommands = {};   // ConfigManager.commandRemember: last battle command per actor
   const actorCommand = async actor => {
     for (;;) {
-      const commands = [{ label: terms.commands?.[2] || 'Attack', kind: 'attack' }];
-      if (actor.skills().length) commands.push({ label: terms.commands?.[5] || 'Skill', kind: 'skill' });
-      commands.push({ label: terms.commands?.[3] || 'Guard', kind: 'guard' });
-      if (Object.values(items).some(count => count > 0)) commands.push({ label: terms.commands?.[4] || 'Item', kind: 'item' });
-      const rememberedAt = commandRemember ? commands.findIndex(entry => entry.kind === rememberedCommands[actor.actorId]) : -1;
-      const command = await pick(`${statusText(actor)}\n${actor.name}?`, commands, { back: false, initial: rememberedAt < 0 ? 0 : rememberedAt });
+      const configured = hooks.getActorBattleCommands?.(actor);
+      const hasConfigured = Array.isArray(database.battleCommands) && database.battleCommands.length > 0;
+      const commands = hasConfigured ? (configured || []).map(id => database.battleCommands[Number(id)]).filter(Boolean).map(entry => ({
+        label: entry.name,
+        kind: ['attack', 'skill', 'subskill', 'guard', 'item', 'escape', 'special'][Number(entry.type)] || 'special',
+        subset: entry.subset,
+        commandId: Number(entry.id),
+      })).filter(entry => entry.kind !== 'skill' || actor.skills().length)
+        .filter(entry => entry.kind !== 'subskill' || actor.skills().some(skill => Number(skill.type) === Number(entry.subset)))
+        .filter(entry => entry.kind !== 'item' || Object.values(items).some(count => count > 0))
+        .filter(entry => entry.kind !== 'escape' || canEscape) : [];
+      const availableCommands = hasConfigured ? commands : [{ label: terms.commands?.[2] || 'Attack', kind: 'attack' }];
+      if (!hasConfigured) {
+        if (actor.skills().length) availableCommands.push({ label: terms.commands?.[5] || 'Skill', kind: 'skill' });
+        availableCommands.push({ label: terms.commands?.[3] || 'Guard', kind: 'guard' });
+        if (Object.values(items).some(count => count > 0)) availableCommands.push({ label: terms.commands?.[4] || 'Item', kind: 'item' });
+        if (hooks.getBattleOptions?.()?.rowCommand && actor.formationRows > 1) availableCommands.push({ label: 'Row', kind: 'row' });
+      }
+      if (!availableCommands.length) return { subject: actor, kind: 'wait' };
+      const rememberedAt = commandRemember ? availableCommands.findIndex(entry => entry.kind === rememberedCommands[actor.actorId]) : -1;
+      const command = await pick(`${statusText(actor)}\n${actor.name}?`, availableCommands, { back: false, initial: rememberedAt < 0 ? 0 : rememberedAt });
       if (!command) continue;
       if (commandRemember) rememberedCommands[actor.actorId] = command.kind;
-      if (command.kind === 'guard') return { subject: actor, kind: 'guard', item: database.skills?.[guardSkillId(database)] };
-      if (command.kind === 'attack') { const target = await chooseTarget(actor, database.skills[attackSkillId(database)]); if (target) return { subject: actor, kind: 'skill', item: database.skills[attackSkillId(database)], target }; continue; }
-      if (command.kind === 'skill') {
-        const known = actor.skills();
+      const chooseAction = async action => {
+        return { ...action, ...(Number.isFinite(command.commandId) ? { commandId: command.commandId } : {}) };
+      };
+      if (command.kind === 'row') { actor.formationRow = actor.formationRow === 0 ? actor.formationRows - 1 : 0; continue; }
+      if (command.kind === 'guard') return chooseAction({ subject: actor, kind: 'guard', item: database.skills?.[guardSkillId(database)] });
+      if (command.kind === 'attack') { const target = await chooseTarget(actor, database.skills[attackSkillId(database)]); if (target) return chooseAction({ subject: actor, kind: 'skill', item: database.skills[attackSkillId(database)], target }); continue; }
+      if (command.kind === 'escape') return chooseAction({ subject: actor, kind: 'escape' });
+      if (command.kind === 'special') return chooseAction({ subject: actor, kind: 'wait' });
+      if (command.kind === 'skill' || command.kind === 'subskill') {
+        const known = actor.skills().filter(skill => command.kind !== 'subskill' || Number(skill.type) === Number(command.subset));
         const knownOrder = known.length ? hooks.listOrder?.('Window_SkillList', known) : null;
         const skill = await pick(`${actor.name}`, (knownOrder || known).map(entry => ({ label: `${entry.name}${entry.mpCost ? ` (${entry.mpCost} ${basic(5)})` : ''}`, skill: entry })));
         if (!skill) continue;
         if (!canPay(actor, skill.skill)) { await say(`${actor.name}: ${basic(4)}?`); continue; }
         const target = needsTarget(skill.skill) ? await chooseTarget(actor, skill.skill) : null;
         if (needsTarget(skill.skill) && !target) continue;
-        return { subject: actor, kind: 'skill', item: skill.skill, target };
+        return chooseAction({ subject: actor, kind: 'skill', item: skill.skill, target });
       }
       if (command.kind === 'item') {
         const usable = Object.entries(items).filter(([id, count]) => count > 0 && database.items?.[id]?.occasion !== 3 && database.items?.[id]?.occasion !== 2).map(([id]) => ({ label: `${database.items[id].name} ×${items[id]}`, id }));
@@ -538,7 +585,7 @@ export async function runBattle(options) {
         const item = database.items[chosen.id];
         const target = needsTarget(item) ? await chooseTarget(actor, item) : null;
         if (needsTarget(item) && !target) continue;
-        return { subject: actor, kind: 'item', item, itemId: chosen.id, target };
+        return chooseAction({ subject: actor, kind: 'item', item, itemId: chosen.id, target });
       }
     }
   };
@@ -567,6 +614,36 @@ export async function runBattle(options) {
     return { subject: enemy, kind: 'skill', item: database.skills[pool[0].skillId] };
   };
 
+  const autoAction = actor => {
+    const opponents = enemies.filter(enemy => enemy.alive), allies = actors.filter(member => member.alive), deadAllies = actors.filter(member => member.dead);
+    let best = { subject: actor, kind: 'skill', item: database.skills[attackSkillId(database)], target: pickRandom(opponents) };
+    let bestScore = -Infinity;
+    const candidates = [database.skills[attackSkillId(database)], ...actor.skills()].filter((skill, index, list) => skill && list.indexOf(skill) === index && canPay(actor, skill));
+    for (const item of candidates) {
+      const scope = Number(item.scope);
+      const targets = scope === 1 || scope === 2 ? opponents : scope === 7 || scope === 8 ? allies : scope === 9 || scope === 10 ? deadAllies : scope === 11 ? [actor] : [];
+      if (!targets.length) continue;
+      const values = targets.map(target => {
+        const damage = damageFor(actor, target, item).value;
+        const friendly = target.isActor;
+        let value = friendly ? Math.min(Math.max(0, -damage), Math.max(0, target.mhp - target.hp)) : Math.max(0, damage);
+        for (const effect of item.effects || []) {
+          if (effect.code === 11 && friendly) value += Math.min(Math.max(0, Math.floor(target.mhp * Number(effect.value1 || 0) + Number(effect.value2 || 0))), target.mhp - target.hp);
+          if (effect.code === 21 && Number(effect.value1) > 0 && !target.hasState(Number(effect.dataId))) value += 12;
+          if ((effect.code === 31 || effect.code === 32) && Number(effect.value1) > 0) value += 8;
+        }
+        return { target, value };
+      });
+      const score = (scope === 2 || scope === 8 || scope === 10 ? values.reduce((sum, entry) => sum + entry.value, 0) : Math.max(...values.map(entry => entry.value)))
+        - Number(item.mpCost || 0) * .25 - Number(item.tpCost || 0) * .1;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { subject: actor, kind: 'skill', item, target: values.sort((a, b) => b.value - a.value)[0]?.target };
+      }
+    }
+    return best;
+  };
+
   const confusedTarget = (subject, action) => {
     const restriction = subject.restriction;
     if (restriction === 1) return pickRandom(foes(subject).filter(battler => battler.alive));
@@ -588,7 +665,12 @@ export async function runBattle(options) {
     if (action.kind === 'item') { if (item.consumable !== false) { items[action.itemId] -= 1; if (items[action.itemId] <= 0) delete items[action.itemId]; } }
     if (target && !target.alive && Number(item.scope) === 1) target = pickRandom(foes(subject).filter(battler => battler.alive));
     if (target) subject.lastTarget = target;
-    await useItem(subject, item, target, { consumeItem: action.kind === 'item' });
+    const combo = subject.isActor ? subject.record?.battleCombo : null;
+    // RPG Maker 2003 repeats the action only when this actor selected the configured
+    // battle command, and only for Attack, Skill, or Subskill commands.
+    const repeatMultiplier = action.kind === 'skill' && Number.isFinite(action.commandId)
+      && Number(combo?.command) === action.commandId ? Math.max(1, Math.trunc(Number(combo.multiple) || 1)) : 1;
+    await useItem(subject, item, target, { consumeItem: action.kind === 'item', repeatMultiplier });
   };
 
   // Force Action (command 339): the runner's forceAction logic.
@@ -686,7 +768,12 @@ export async function runBattle(options) {
   // Abort Battle (command 340): BattleManager.abort ends the fight at once with the escape result (no rewards,
   // no defeat), and the interpreter takes the Escape branch of the Battle Processing command.
   let aborted = false;
-  hooks.onControls?.({ forceAction, abort: () => { aborted = true; } });
+  // Maniac Control Battle's "state added" hook: states are added from effect code that cannot wait, so each addition is queued and
+  // the hook (a common event run by the scene) is awaited between actions and at the end of the turn.
+  battle.stateEvents = [];
+  const flushStateHooks = async () => { while (battle.stateEvents.length) { const event = battle.stateEvents.shift(); await hooks.maniacHook?.('setState', [event.enemy ? 1 : 0, event.index, event.id]); } };
+  let escapeAllowed = canEscape;   // Maniac Change Battle Command Ex can take the Escape command away (or give it back) mid-battle
+  hooks.onControls?.({ forceAction, abort: () => { aborted = true; }, setEscape: allowed => { escapeAllowed = canEscape && allowed !== false; } });
   await hooks.onStart?.({ actors, enemies });
   await say(format(message('emerge'), visibleEnemies[0].name + (visibleEnemies.length > 1 ? ` +${visibleEnemies.length - 1}` : '')));
   // A random encounter may open with a first strike (BattleManager.onEncounter): the party acts first, or the troop does.
@@ -696,14 +783,110 @@ export async function runBattle(options) {
   if (strike) await say(format(message(strike), actors[0]?.name || ''));
   let escapeRatio = 0.5 * (actors.reduce((sum, actor) => sum + actor.agi, 0) / actors.length) / Math.max(1, enemies.reduce((sum, enemy) => sum + enemy.agi, 0) / enemies.length);
   let outcome = null;
-  for (let safety = 0; safety < 200 && !outcome; safety++) {
+  if (atbMode) {
+    // RPG Maker 2003 starts each battler's ATB gauge at half, with the
+    // preemptive side full or the ambushed side full.
+    const maxAtb = 300000;
+    for (const battler of [...actors, ...enemies]) {
+      battler.atbGauge = strike === 'preemptive' ? (battler.isActor ? maxAtb : 0)
+        : strike === 'surprise' ? (battler.isActor ? 0 : maxAtb) : maxAtb / 2;
+    }
+    const actedThisRound = new Set();
+    for (let actionCount = 0; actionCount < 10000 && !outcome; actionCount++) {
+      if (aborted) { outcome = 'escape'; break; }
+      if (partyDown()) { outcome = 'lose'; break; }
+      if (troopDown()) { outcome = 'win'; break; }
+      const visible = [...actors, ...enemies].filter(battler => battler.appeared && !battler.escaped);
+      const eligible = visible.filter(battler => battler.alive && battler.canMove);
+      // EasyRPG/RPG_RT fills gauges for every living enemy, including one
+      // currently unable to act; actors only fill while they can act. All
+      // visible battlers still contribute agility to the shared denominator.
+      const gaugeTargets = visible.filter(battler => battler.alive && (!battler.isActor || battler.canMove));
+      if (!eligible.length) { outcome = partyDown() ? 'lose' : troopDown() ? 'win' : 'escape'; break; }
+      const ready = eligible.filter(battler => battler.atbGauge >= maxAtb);
+      if (!ready.length) {
+        // Game_Battle::UpdateAtbGauges fills all active battlers each frame.
+        // Fast-forward the same integer increment to the next ready battler.
+        const sumAgi = Math.max(1, visible.reduce((sum, battler) => sum + Math.max(0, battler.agi), 0) * 100);
+        const increment = battler => Math.max(1, Math.trunc(maxAtb / Math.max(1, Math.trunc(sumAgi / (Math.max(0, battler.agi) + 1)))));
+        const ticks = Math.max(1, Math.min(...gaugeTargets.map(battler => Math.ceil((maxAtb - battler.atbGauge) / increment(battler)))));
+        for (const battler of gaugeTargets) battler.atbGauge = Math.min(maxAtb, battler.atbGauge + increment(battler) * ticks);
+        continue;
+      }
+      ready.sort((left, right) => right.atbGauge - left.atbGauge || right.agi - left.agi || left.index - right.index);
+      const subject = ready[0];
+      turn = Math.max(1, turn);
+      let action;
+      if (subject.isActor) {
+        // Fight/escape is normally a separate party window in 2k3. Keep it
+        // before each ready actor so an ATB action can be escaped independently.
+        const commandFlags = hooks.getBattleOptions?.()?.commands;
+        const options = commandFlags ? [
+          ...(commandFlags.fight ? [{ label: terms.commands?.[0] || 'Fight', kind: 'fight' }] : []),
+          ...(commandFlags.auto ? [{ label: 'Auto', kind: 'auto' }] : []),
+          ...(commandFlags.escape && escapeAllowed ? [{ label: terms.commands?.[1] || 'Escape', kind: 'escape' }] : []),
+          ...(commandFlags.win ? [{ label: 'Win', kind: 'win' }] : []),
+          ...(commandFlags.lose ? [{ label: 'Lose', kind: 'lose' }] : []),
+        ].slice(0, 4) : [{ label: terms.commands?.[0] || 'Fight', kind: 'fight' }, ...(escapeAllowed ? [{ label: terms.commands?.[1] || 'Escape', kind: 'escape' }] : [])];
+        const fight = options.length === 0 ? { kind: 'auto' } : options.length === 1 ? options[0] : await pick(`${statusText(null)}`, options, { back: false });
+        if (fight?.kind === 'win') { outcome = 'win'; break; }
+        if (fight?.kind === 'lose') { outcome = 'lose'; break; }
+        if (fight?.kind === 'escape') {
+          await say(format(message('escapeStart'), partyName()));
+          if ((turn === 1 && strike === 'preemptive') || rng() < escapeRatio) { outcome = 'escape'; break; }
+          escapeRatio += 0.1;
+          await say(message('escapeFailure'));
+          subject.atbGauge = 0;
+          action = { subject, kind: 'wait' };
+        } else action = subject.restriction > 0 && subject.restriction < 4
+          ? { subject, kind: 'skill', item: database.skills[attackSkillId(database)] }
+          : fight?.kind === 'auto' ? autoAction(subject) : await actorCommand(subject);
+      } else action = enemyAction(subject);
+
+      subject.battleTurn++;
+      await hooks.onBeforeAction?.({ actors, enemies, turn, action });
+      if (action.kind === 'wait') await hooks.onAction?.({ actors, enemies, turn, action });
+      else if (action.kind === 'escape') {
+        await say(format(message('escapeStart'), partyName()));
+        if ((turn === 1 && strike === 'preemptive') || rng() < escapeRatio) { outcome = 'escape'; break; }
+        escapeRatio += 0.1;
+        await say(message('escapeFailure'));
+        await hooks.onAction?.({ actors, enemies, turn, action });
+      } else {
+        await executeAction(action);
+        await flushStateHooks();
+        await hooks.onAction?.({ actors, enemies, turn, action });
+      }
+      subject.atbGauge = 0;
+      actedThisRound.add(subject);
+      const stillActing = [...actors, ...enemies].filter(battler => battler.alive && battler.canMove);
+      if (stillActing.length && stillActing.every(battler => actedThisRound.has(battler))) {
+        await endOfTurn();
+        await flushStateHooks();
+        await hooks.onTurn?.(turn, { actors, enemies });
+        turn++;
+        actedThisRound.clear();
+      }
+    }
+  } else for (let safety = 0; safety < 200 && !outcome; safety++) {
     if (aborted) { outcome = 'escape'; break; }
     turn++;
     // On the turn of a first strike the surprised party gets no command, and the preemptive party's turn comes first.
     const partyActs = !(turn === 1 && strike === 'surprise');
     const troopActs = !(turn === 1 && strike === 'preemptive');
-    // party command
-    const fight = partyActs ? await pick(`${statusText(null)}`, [{ label: terms.commands?.[0] || 'Fight', kind: 'fight' }, ...(canEscape ? [{ label: terms.commands?.[1] || 'Escape', kind: 'escape' }] : [])], { back: false }) : { kind: 'fight' };
+    // Party command. Maniac 3011 changes which actions are offered while the
+    // battle troop's event is running; the options are read each turn.
+    const commandFlags = hooks.getBattleOptions?.()?.commands;
+    const options = commandFlags ? [
+      ...(commandFlags.fight ? [{ label: terms.commands?.[0] || 'Fight', kind: 'fight' }] : []),
+      ...(commandFlags.auto ? [{ label: 'Auto', kind: 'auto' }] : []),
+      ...(commandFlags.escape && escapeAllowed ? [{ label: terms.commands?.[1] || 'Escape', kind: 'escape' }] : []),
+      ...(commandFlags.win ? [{ label: 'Win', kind: 'win' }] : []),
+      ...(commandFlags.lose ? [{ label: 'Lose', kind: 'lose' }] : [])
+    ].slice(0, 4) : [{ label: terms.commands?.[0] || 'Fight', kind: 'fight' }, ...(escapeAllowed ? [{ label: terms.commands?.[1] || 'Escape', kind: 'escape' }] : [])];
+    const fight = partyActs ? options.length === 0 ? { kind: 'auto' } : options.length === 1 ? options[0] : await pick(`${statusText(null)}`, options, { back: false }) : { kind: 'fight' };
+    if (fight?.kind === 'win') { outcome = 'win'; break; }
+    if (fight?.kind === 'lose') { outcome = 'lose'; break; }
     if (fight?.kind === 'escape') {
       await say(format(message('escapeStart'), partyName()));
       if ((turn === 1 && strike === 'preemptive') || rng() < escapeRatio) { outcome = 'escape'; break; }
@@ -711,19 +894,34 @@ export async function runBattle(options) {
       await say(message('escapeFailure'));
     } else {
       const queue = [];
-      if (partyActs) for (const actor of actors) if (actor.canMove) queue.push(actor.restriction > 0 && actor.restriction < 4 ? { subject: actor, kind: 'skill', item: database.skills[attackSkillId(database)] } : await actorCommand(actor));
+      if (partyActs) for (const actor of actors) if (actor.canMove) queue.push(actor.restriction > 0 && actor.restriction < 4 ? { subject: actor, kind: 'skill', item: database.skills[attackSkillId(database)] } : fight?.kind === 'auto' ? autoAction(actor) : await actorCommand(actor));
       if (troopActs) for (const enemy of enemies) if (enemy.alive && enemy.canMove) queue.push(enemyAction(enemy));
-      queue.sort((left, right) => (right.kind === 'guard') - (left.kind === 'guard') || speedOf(right) - speedOf(left));
+      queue.sort((left, right) => (right.kind === 'guard') - (left.kind === 'guard')
+        || (Number(right.subject.atbGauge) - Number(left.subject.atbGauge)) || speedOf(right) - speedOf(left));
       for (const action of queue) {
         if (partyDown() || troopDown() || aborted) break;
+        if (action.subject) action.subject.battleTurn++;
+        await hooks.onBeforeAction?.({ actors, enemies, turn, action });
+        if (action.kind === 'wait') { await hooks.onAction?.({ actors, enemies, turn, action }); continue; }
+        if (action.kind === 'escape') {
+          await say(format(message('escapeStart'), partyName()));
+          if ((turn === 1 && strike === 'preemptive') || rng() < escapeRatio) { outcome = 'escape'; break; }
+          escapeRatio += 0.1;
+          await say(message('escapeFailure'));
+          await hooks.onAction?.({ actors, enemies, turn, action });
+          continue;
+        }
         await executeAction(action);
-        hooks.onAction?.({ actors, enemies, turn });
+        await flushStateHooks();
+        await hooks.onAction?.({ actors, enemies, turn, action });
       }
     }
     if (aborted) { outcome = 'escape'; break; }
     if (partyDown()) { outcome = 'lose'; break; }
     if (troopDown()) { outcome = 'win'; break; }
+    for (const battler of [...actors, ...enemies]) if (battler.alive) battler.atbGauge = clamp(battler.atbGauge + Math.max(1, battler.agi), 0, 300000);
     await endOfTurn();
+    await flushStateHooks();
     await hooks.onTurn?.(turn, { actors, enemies });
     if (partyDown()) { outcome = 'lose'; break; }
     if (troopDown()) { outcome = 'win'; break; }

@@ -56,8 +56,9 @@ Two branches, picked from `manifest.titleScreen`, the same for every engine:
 
 - `TileMap` with the six MV layers (characters between lower/above groups);
   autotile sheets reconstructed client-side into static atlases (XP 48×8 and
-  MV A1–A4 shapes from the manifest tileset tables). Panorama/fog/foreground
-  from map settings; `ScreenEffects` (fade/flash/tint/shake) above the world,
+  MV A1-A4 shapes from the manifest tileset tables). Panorama/fog from map
+  settings (a third-party plugin's foreground layers are not read: docs/removed-shims.md);
+  `ScreenEffects` (fade/flash/tint/shake) above the world,
   below the window stack so effects wash the world, never the text.
 - Characters from `characterFrames` cell math (never assumed 48px),
   feet-anchored with the 6px shiftY (`!` objects exempt); grid movement,

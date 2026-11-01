@@ -19,3 +19,16 @@
 /.opencode/
 /.playwright-mcp/
 /.coord-session
+# Reference documentation downloaded for local reading (its authors keep their rights: references/README.md says to check before redistributing),
+# test-run outputs, Python caches and database backups.
+/references/2000-2003/
+/references/easyrpg/
+/references/forums-rpgmaker/
+/references/mv/
+/references/mz/
+/references/vx/
+/references/xp/
+/references/xp-vx-vxace/
+/reports/
+__pycache__/
+*.bak-*

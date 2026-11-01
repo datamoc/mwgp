@@ -75,6 +75,18 @@ const base = manifest();
   assert.equal(condition.async, undefined);
 }
 
+// 5b. a condition that waits on frames becomes async, like at conversion
+// (a Conditional Branch script that shows a blocking screen must keep its
+// await through a Studio save, or the battle/scene it opens breaks)
+{
+  const edited = manifest();
+  const condition = edited.maps[0].mwgEvents[0].pages[0].commands[4].if.script;
+  condition.source = 'Graphics.update\n$game_switches[9]';
+  await recompileScripts(edited, base);
+  assert.equal(condition.async, true, condition.js);
+  assert.match(condition.js, /await/);
+}
+
 // 6. Ruby that does not parse is reported loudly: error kept, no stale js left to run
 {
   const edited = manifest();

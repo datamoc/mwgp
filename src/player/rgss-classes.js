@@ -129,7 +129,9 @@ export function createRgssClasses({ warnOnce, files, uptime = () => 0, keys = nu
     const known = new Set(methods.filter(name => !['dispose', 'disposed', 'flash', 'update'].includes(name)));
     const Base = class {
       constructor(...args) {
-        const store = { ...extra, __args: args };
+        // Diagnostics only: which game class built this object (shown by screen debug).
+        const rawName = typeof new.target === 'function' ? new.target.name : null;
+        const store = { ...extra, __args: args, __cls: typeof rawName === 'string' && rawName ? rawName : owner };
         const self = new Proxy(this, {
           get: (target, key) => {
             if (typeof key === 'symbol') return Reflect.get(target, key);
@@ -403,11 +405,17 @@ export function createRgssClasses({ warnOnce, files, uptime = () => 0, keys = nu
   }
   const drawable = typeof document !== 'undefined' || typeof OffscreenCanvas !== 'undefined';
   const displayDefaults = { visible: true, x: 0, y: 0, z: 0, ox: 0, oy: 0, opacity: 255, color: undefined, tone: undefined };
-  const Sprite = display('Sprite', ['dispose', 'disposed', 'flash', 'update'], { ...displayDefaults, zoom_x: 1, zoom_y: 1, angle: 0, mirror: false, blend_type: 0, bush_depth: 0 });
-  const Viewport = display('Viewport', ['dispose', 'disposed', 'flash', 'update'], { ...displayDefaults });
-  const Plane = display('Plane', ['dispose', 'disposed'], { ...displayDefaults, zoom_x: 1, zoom_y: 1, blend_type: 0 });
-  const Window = display('Window', ['dispose', 'disposed', 'update'], { ...displayDefaults, width: 0, height: 0, active: true, pause: false, opacity: 255, back_opacity: 255, contents_opacity: 255, stretch: true });
-  const Tilemap = display('Tilemap', ['dispose', 'disposed', 'update'], { ...displayDefaults });
+  // RGSS builds display objects with engine defaults (a new Window is visible at 0,0 with z 100 and full openness);
+  // game code reads those through `@x`-style ivars, so the store seeds the same defaults or windows the game never
+  // positions stay unsynchronised (invisible children, NaN z) instead of matching the engine.
+  const ivars = values => Object.fromEntries(Object.entries(values).map(([key, value]) => [`_${key}`, value]));
+  const spriteIvars = { visible: true, x: 0, y: 0, z: 0, ox: 0, oy: 0, opacity: 255, zoom_x: 1, zoom_y: 1, angle: 0, mirror: false, blend_type: 0, bush_depth: 0 };
+  const windowIvars = { visible: true, x: 0, y: 0, z: 100, ox: 0, oy: 0, opacity: 255, width: 0, height: 0, openness: 255, back_opacity: 255, contents_opacity: 255, active: true };
+  const Sprite = display('Sprite', ['dispose', 'disposed', 'flash', 'update'], { ...displayDefaults, ...ivars(spriteIvars), zoom_x: 1, zoom_y: 1, angle: 0, mirror: false, blend_type: 0, bush_depth: 0 });
+  const Viewport = display('Viewport', ['dispose', 'disposed', 'flash', 'update'], { ...displayDefaults, ...ivars({ ...spriteIvars, z: 0 }) });
+  const Plane = display('Plane', ['dispose', 'disposed'], { ...displayDefaults, ...ivars({ ...spriteIvars }), zoom_x: 1, zoom_y: 1, blend_type: 0 });
+  const Window = display('Window', ['dispose', 'disposed', 'update'], { ...displayDefaults, ...ivars(windowIvars), width: 0, height: 0, active: true, pause: false, opacity: 255, back_opacity: 255, contents_opacity: 255, stretch: true });
+  const Tilemap = display('Tilemap', ['dispose', 'disposed', 'update'], { ...displayDefaults, ...ivars(spriteIvars) });
 
   // Table: RGSS's compact 1-3 dimensional integer array.
   class Table {

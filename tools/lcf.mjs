@@ -164,8 +164,9 @@ export const isLcfProject = (names) => names.includes("RPG_RT.ldb") && names.inc
 // RPG_RT.ldb: the Database object's fields are chunks 11-32; the record
 // sections are LCF arrays (count prefix + keyed entries) whose first chunk
 // is the record name. Section ids follow liblcf's Database layout; the two
-// single-object sections (terms 21, system 22) and the 2003 additions whose
-// layout is not yet mapped (29, 32) stay raw chunk lists. Verified against
+// single-object sections (terms 21, system 22) and the 2003 addition whose
+// layout is not yet mapped (32) stay raw chunk lists. Section 29 holds the
+// RM2K3 battle-command definitions. Verified against
 // real databases: section counts and record names must come out readable.
 const DATABASE_SECTIONS = {
   11: 'actors', 12: 'skills', 13: 'items', 14: 'enemies', 15: 'troops',
@@ -180,9 +181,17 @@ export function parseDatabase(buffer) {
   for (const chunk of chunks) {
     const name = DATABASE_SECTIONS[chunk.id];
     if (name) {
+      if (chunk.id === 30) database.rpg2k3 = true;
       database[name] = readArray(chunk.data).map((entry) => ({
         id: entry.id, name: chunkString(findChunk(entry.chunks, 0x01)), chunks: entry.chunks,
       }));
+    } else if (chunk.id === 29) {
+      database.rpg2k3 = true;
+      const fields = readChunks(chunk.data, 0, chunk.data.length);
+      const commands = findChunk(fields, 0x0A);
+      database.battleCommands = commands ? readArray(commands.data).map((entry) => ({
+        id: entry.id, name: chunkString(findChunk(entry.chunks, 0x01)), chunks: entry.chunks,
+      })) : [];
     } else if (chunk.id === 21) database.terms = readChunks(chunk.data, 0, chunk.data.length);
     else if (chunk.id === 22) database.system = readChunks(chunk.data, 0, chunk.data.length);
     else if (chunk.data.length) database.raw[chunk.id] = chunk;

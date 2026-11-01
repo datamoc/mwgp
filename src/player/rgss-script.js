@@ -394,6 +394,32 @@ export function rubyFormat(template, args) {
   });
 }
 
+// Ruby's `slice!` on a String (emitted as `.splice`, rewritten to `__splice`): the removed
+// piece is returned and the variable reassigned; an Array is spliced in place. Besides the
+// start/length pair the game's word-wrap loop passes a regexp with a capture index
+// (`slice!(/re/, 1)`), which deletes the whole leftmost match and returns the capture.
+export function rubySliceBang(target, assign, ...args) {
+  if (Array.isArray(target)) return target.splice(...args);
+  const text = String(target ?? '');
+  const cut = (at, length, out) => { assign(text.slice(0, at) + text.slice(at + length)); return out; };
+  const [first, second] = args;
+  if (first instanceof RegExp) {
+    const plain = first.global || first.sticky ? new RegExp(first.source, [...first.flags].filter(flag => flag !== 'g' && flag !== 'y').join('')) : first;
+    const match = text.match(plain);
+    if (!match) return null;
+    const at = match.index ?? 0, whole = match[0] ?? '';
+    const out = typeof second === 'number' ? (match[second] ?? null) : typeof second === 'string' ? (match.groups?.[second] ?? null) : whole;
+    return cut(at, whole.length, out);
+  }
+  if (typeof first === 'string') {
+    const at = text.indexOf(first);
+    return at < 0 ? null : cut(at, first.length, first);
+  }
+  const from = first < 0 ? Math.max(0, text.length + first) : first;
+  const count = second === undefined ? 1 : second;
+  return cut(from, count, text.slice(from, from + count));
+}
+
 // Something the game can run as a scene: an object with a main loop.
 export function isGameSceneInstance(value) {
   return Boolean(value && typeof value === 'object' && typeof value.main === 'function');
@@ -686,6 +712,11 @@ export function createRgssRuntime(scene, { mapId, mapEvents = [], mapSize = {}, 
   // `attr_reader :name` on a class is a getter (`x.name` is the value). Instances (constructed or rehydrated) answer
   // such names with a function returning the value, and keep `this` as the instance, since the class's own code
   // reads them as calls too.
+  // RGSS builds display objects with engine defaults (a new Window is visible at 0,0 with z 100 and full
+  // openness); a game class that reimplements Window in Ruby (Essentials' SpriteWindow) reads those through
+  // `@x`-style ivars that nothing ever assigns. Answer the engine default for those instead of undefined, but
+  // only on instances carrying the window-children registry, so unrelated game state keeps Ruby nil semantics.
+  const RGSS_DISPLAY_DEFAULTS = { _visible: true, _x: 0, _y: 0, _z: 100, _ox: 0, _oy: 0, _opacity: 255, _width: 0, _height: 0, _openness: 255, _back_opacity: 255, _contents_opacity: 255, _active: true };
   const gameInstance = instance => (definedMethods.size ? new Proxy(instance, {
     set: (target, key, value, receiver) => {
       if (typeof key === 'string' && !(key in target) && typeof target['[]='] === 'function') { target['[]='](key, value); return true; }
@@ -697,6 +728,7 @@ export function createRgssRuntime(scene, { mapId, mapEvents = [], mapSize = {}, 
       if ((key === 'keys' || key === 'values') && typeof value === 'function') return arrayLikeCallable(() => value.call(receiver));
       // Index syntax on a class that defines Ruby's `[]` / `[]=`: `options[name]` calls the method.
       if (value === undefined && typeof key === 'string' && typeof target['[]'] === 'function' && !(key in target)) return target['[]'](key);
+      if (value === undefined && typeof key === 'string' && key in RGSS_DISPLAY_DEFAULTS && Object.hasOwn(target, '_sprites')) return RGSS_DISPLAY_DEFAULTS[key];
       // Never for an underscore-prefixed key: that's a plain ivar field, never a method call, even if some unrelated
       // class in the game happens to define a method of that literal (underscored) name.
       return typeof key === 'string' && !key.startsWith('_') && typeof value !== 'function' && callableMethods.has(key) && Reflect.has(target, key) ? () => value : value;
@@ -871,7 +903,10 @@ export function createRgssRuntime(scene, { mapId, mapEvents = [], mapSize = {}, 
   // RGSS1 scene switching: the game assigns `$scene = SomeScene.new`; this
   // marker stands for the player's own map scene, so an assignment the game
   // makes is visible as a change (see takeSceneRequest in the runtime API).
-  const mapSceneMarker = { __mwgpMapScene: true };
+  // It also answers the `$scene.spriteset` reads animation code makes while
+  // the map scene is showing; a second `$scene` key would shadow the marker
+  // and every boot would warn about a request nobody made.
+  const mapSceneMarker = { __mwgpMapScene: true, spriteset: () => ({ addUserAnimation: () => ({ disposed: () => true }) }) };
   const builtins = {
     $scene: mapSceneMarker,
     $game_switches: keyed(key => current.state.game.switch(key), (key, value) => current.state.game.setSwitch(key, Boolean(value))),
@@ -899,11 +934,6 @@ export function createRgssRuntime(scene, { mapId, mapEvents = [], mapSize = {}, 
     }, 'Game_Temp'),
     $game_system: openObject('system', {}, 'Game_System'),
     $game_screen: openObject('screen', {}, 'Game_Screen'),
-    $scene: {
-      spriteset: () => ({
-        addUserAnimation: () => ({ disposed: () => true })
-      })
-    },
     // Ruby's Time over a JS Date: the clock readers games use (Pokémon-style clocks, save stamps) and strftime.
     Time: (() => {
       const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -990,18 +1020,8 @@ export function createRgssRuntime(scene, { mapId, mapEvents = [], mapSize = {}, 
     // `Object.defineProperties(X, Object.getOwnPropertyDescriptors(M))` to this).
     // `::Name` from inside a namespace: the sandbox's own global lookup (builtins, then the game's units).
     get __global() { return scope; },
-    // Ruby `slice!` on a String (emitted as `.splice`): the removed piece is returned and the variable reassigned; an Array is
-    // spliced in place.
-    __splice: (target, assign, ...args) => {
-      if (Array.isArray(target)) return target.splice(...args);
-      const [start, length] = args;
-      const text = String(target ?? '');
-      const from = start < 0 ? Math.max(0, text.length + start) : start;
-      const count = length === undefined ? 1 : length;
-      const removed = text.slice(from, from + count);
-      assign(text.slice(0, from) + text.slice(from + count));
-      return removed;
-    },
+    // Ruby `slice!` on a String (emitted as `.splice`): see `rubySliceBang` above.
+    __splice: (target, assign, ...args) => rubySliceBang(target, assign, ...args),
     // Ruby's `$~` (English: `$MATCH`): the last `str =~ /re/` match.
     get $MATCH() { return lastMatch ? { pre_match: lastMatch.text.slice(0, lastMatch.index), post_match: lastMatch.text.slice(lastMatch.index + lastMatch.groups[0].length), to_a: lastMatch.groups, ...lastMatch.groups } : null; },
     __mixin: (target, descriptors) => {
@@ -1792,6 +1812,22 @@ ${iterableLoops(js)}
     // member names (getters are listed, not invoked).
     // A canvas the game wrote under this name (see writeImage), for the scene to draw.
     imageCanvas,
+    // The game's own Game_Screen zoom (Game_Screen.startZoom from a script or plugin), advanced by `seconds`:
+    // { scale, x, y } with the zoom centre in screen pixels, or null when the engine has none or nothing is zoomed.
+    // MZ's updateZoom advances by SceneManager._deltaTime, MV's by one frame per call.
+    screenZoom(seconds = 1 / 60) {
+      const screen = pluginGlobals.$gameScreen;
+      if (dialect !== 'mv' || !screen || typeof screen.zoomScale !== 'function') return null;
+      try {
+        if (/_deltaTime/.test(String(screen.updateZoom))) {
+          if (pluginGlobals.SceneManager) pluginGlobals.SceneManager._deltaTime = seconds;
+          screen.updateZoom();
+        } else for (let i = 0, frames = Math.round(seconds * 60); i < frames; i++) screen.updateZoom?.();
+        const scale = Number(screen.zoomScale());
+        if (!(scale > 0) || Math.abs(scale - 1) < 1e-6) return null;
+        return { scale, x: Number(screen._zoomX || 0), y: Number(screen._zoomY || 0) };
+      } catch (error) { warnOnce('screenZoom', `Game_Screen zoom failed: ${error.message}`); return null; }
+    },
     // The display objects of the RGSS screen right now (diagnostics).
     screenItems: () => screen?.debug?.() ?? [],
     introspect() {

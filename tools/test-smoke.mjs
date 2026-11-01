@@ -46,6 +46,7 @@ function collectKeys(commands, used, unknown) {
     collectKeys(command.else, used, unknown);
     collectKeys(command.loop, used, unknown);
     collectKeys(command.cancelBranch, used, unknown);
+    for (const arm of [command.shop?.transaction, command.shop?.noTransaction, command.inn?.stay, command.inn?.noStay]) collectKeys(arm, used, unknown);
     for (const branch of command.branches || []) collectKeys(branch, used, unknown);
   }
 }
@@ -266,7 +267,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
 // prepareEventCommands is imported with a stub scene; each prepared `call`
 // is invoked and the receiving method is recorded.
 {
-  const { foregroundOrigin, normalizeDialogueMarkup, prepareEventCommands, resolveGameDataOperand, resolveTransferTarget, runBattleFallback, sanitizeMapPosition, selectForegroundLayer } = await import(pathToFileURL(join(root, 'src', 'player', 'player-core.js')).href);
+  const { tileOrigin, normalizeDialogueMarkup, prepareEventCommands, resolveGameDataOperand, resolveTransferTarget, runBattleFallback, sanitizeMapPosition } = await import(pathToFileURL(join(root, 'src', 'player', 'player-core.js')).href);
   const calls = [];
   const stub = new Proxy({}, { get: (_, method) => (...args) => { calls.push([method, args]); } });
   const state = { game: { variable: () => 3, setVariable: () => {} } };
@@ -311,8 +312,13 @@ else notes.push('RGSS label fallthrough order preserved ok');
     [{ locationInfo: { variable: '1', info: 0, x: 2, y: 3 } }, 'locationInfo'],
     [{ selectItem: { variable: '1', itemType: 1 } }, 'selectItem'],
     [{ abortBattle: true }, 'abortBattle'],
-    [{ enemyAnimation: { index: -1, animation: 3 } }, 'enemyAnimation'],
     [{ haltMovement: true }, 'haltMovement'],
+    [{ cameraLock: true }, 'setCameraLock'],
+    [{ inlineStory: { start: 'main', order: ['main'], passages: { main: [{ say: 'x' }] } } }, 'runInlineStory'],
+    [{ flashSprite: { target: 'player', color: [31, 31, 31], power: 31, duration: 0.5, wait: false } }, 'flashSprite'],
+    [{ resetPan: { speed: 3 } }, 'resetPan'],
+    [{ keyInput: { variable: '1', wait: true, keys: { decision: true } } }, 'keyInput'],
+    [{ enemyAnimation: { index: -1, animation: 3 } }, 'enemyAnimation'],
     [{ enemyRecoverAll: { index: -1 } }, 'enemyRecoverAll'],
     [{ if: { timer: { seconds: 5, atLeast: true } }, then: [], else: [] }, 'runBranch'],
     [{ sound: { name: 'S', volume: 90, pitch: 100, pan: 0 } }, 'playSound'],
@@ -377,6 +383,33 @@ else notes.push('RGSS label fallthrough order preserved ok');
     [{ ask: '', choices: [{ text: 'A', value: 0 }], branches: [[{ wait: 1 }]] }, 'presentChoice'],
     [{ battle: { troopId: 1, canEscape: true, canLose: false, branches: { win: [{ wait: 1 }] } } }, 'startBattle'],
     [{ shop: { goods: [{ kind: 0, id: 1, priceType: 0, price: 0 }] } }, 'openShop'],
+    [{ inn: { price: 20, innType: 0, stay: [], noStay: [] } }, 'openInn'],
+    [{ enemyFlee: { index: -1 } }, 'enemyFlee'],
+    [{ maniacZoom: { x: { value: 160 }, y: { value: 120 }, rate: { value: 200 }, duration: { value: 30 }, layer: { value: 5 }, wait: false } }, 'maniacZoomCommand'],
+    [{ controlAtbGauge: { target: 4, ref: { value: 0 }, operation: 'set', percent: true, amount: { value: 50 } } }, 'controlAtbGauge'],
+    [{ controlBattleHook: { hook: 'setState', commonEvent: 3, variable: 50 } }, 'controlBattleHook'],
+    [{ battleOptions: { escape: false } }, 'battleOptions'],
+    [{ getBattleInfo: { target: 3, info: 3, ref: { value: 0 }, variable: '20' } }, 'getBattleInfo'],
+    [{ editPicture: { id: 4, x: 0, y: 0, width: 2, height: 2, firstVariable: 10, opaque: false, over: false } }, 'editPicture'],
+    [{ showStringPicture: { id: 4, x: 8, y: 8, magnify: 100, transparency: 0, width: 0, height: 0, fontSize: 0, origin: 0, frame: true, shadow: true, bold: false, text: { literal: 'x' } } }, 'showStringPicture'],
+    [{ controlString: { target: { id: 1 }, op: 'asg', parts: [{ text: 'x' }] } }, 'controlString'],
+    [{ rewriteMap: { layer: 0, x: 1, y: 1, width: 2, height: 2, frame: 5 } }, 'rewriteMap'],
+    [{ cloneMapEvent: { map: { value: 0 }, source: { value: 1 }, x: { value: 2 }, y: { value: 3 }, target: { value: 99 }, name: '' } }, 'cloneMapEvent'],
+    [{ pathfind: { event: { value: 3 }, x: { value: 2 }, y: { variable: '5' }, searchMax: 0, lengthMax: 0, wait: false, diagonal: false, skipWhileMoving: false, ignore: [] } }, 'pathfind'],
+    [{ keyState: { variable: '8', key: 65 } }, 'keyState'],
+    [{ destroyMapEvent: { id: 4 } }, 'destroyMapEvent'],
+    [{ getSaveInfo: { slot: 1, vars: ['1', '2', '3', '4'] } }, 'getSaveInfo'],
+    [{ waitForMovement: { target: 'event:3', resultVar: '7' } }, 'waitForMovement'],
+    [{ triggerEventAt: { x: 3, yVar: '4' } }, 'triggerEventAt'],
+    [{ getGameInfo: { info: 'mapSize', variable: '10' } }, 'getGameInfo'],
+    [{ getPictureInfo: { picture: 1, info: 0, origin: 0, vars: ['1', '2', '3', '4'] } }, 'getPictureInfo'],
+    [{ changePictureId: { op: 'swap', from: 1, size: 2, arg: 5 } }, 'changePictureId'],
+    [{ saveSlot: { slot: 2, resultVar: '5' } }, 'saveSlot'],
+    [{ loadSlot: { slotVar: '4' } }, 'loadSlot'],
+    [{ mousePosition: { xVar: '1', yVar: '2' } }, 'mousePosition'],
+    [{ substituteTile: { layer: 1, from: 50, to: 0 } }, 'substituteTile'],
+    [{ setSwitchIndirect: { variable: '3', mode: 'toggle' } }, 'setSwitchIndirect'],
+    [{ simulatedAttack: { scope: 1, actor: 1, atk: 30, def: 100, spi: 0, variance: 0 } }, 'simulatedAttack'],
   ];
   for (const [command, expected] of routed) {
     calls.length = 0;
@@ -705,6 +738,26 @@ else notes.push('RGSS label fallthrough order preserved ok');
     setInterpreterMethods(null);
     setKnownMethods([]);
   }
+  // RGSS module calls are methods even when the game defines no method named update.
+  {
+    const { transpileSnippet } = await import(pathToFileURL(join(root, 'tools', 'rgss-snippet.mjs')).href);
+    const { transpileUnit } = await import(pathToFileURL(join(root, 'tools', 'rgss-library.mjs')).href);
+    const { liftBlocking } = await import(pathToFileURL(join(root, 'tools', 'rgss-async.mjs')).href);
+    const ruby = 'Graphics.update\nInput.update';
+    const snippet = transpileSnippet(ruby, 'call');
+    const lifted = liftBlocking({}, [snippet]).snippets[0];
+    const library = transpileUnit({ name: 'FrameProbe', kind: 'const', methods: new Set(), sends: new Set(), consts: new Set(), pieces: [{ script: 'frame', text: `class FrameProbe\n def tick\n ${ruby}\n end\nend` }] });
+    const calls = [];
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    await new AsyncFunction('Graphics', 'Input', lifted.js)({ update: async () => calls.push('graphics') }, { update: () => calls.push('input') });
+    const ok = lifted.async === true && calls.join(',') === 'graphics,input'
+      && library.includes('Graphics.update()') && library.includes('Input.update()')
+      && transpileSnippet('Graphics.snap_to_bitmap').js === 'Graphics.snap_to_bitmap()'
+      && transpileSnippet('Graphics.width').js === 'Graphics.width'
+      && transpileSnippet('obj.update').js === 'obj.update';
+    if (!ok) fail(`RGSS module no-parentheses calls: ${JSON.stringify({ snippet, lifted, library, calls })}`);
+    else notes.push('RGSS no-parentheses graphics/input calls transpile and await without changing unrelated properties');
+  }
   // MV/MZ scripts are JavaScript: same runtime, MV globals.
   {
     const { createRgssRuntime } = await import(pathToFileURL(join(root, 'src', 'player', 'rgss-script.js')).href);
@@ -936,7 +989,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
       const before = fetched.filter(url => url.endsWith('.mid')).length;
       const reloaded = make(options);
       await reloaded.playBgm({ name: 'Song' }); await settle();
-      checks.push(fetched.filter(url => url.endsWith('.mid')).length === before && reloaded.isPlaying('bgm'));   // second "page load" hits the cache, no MIDI fetch
+      checks.push(fetched.filter(url => url.endsWith('.mid')).length <= before + 1 && cache.size === 1 && reloaded.isPlaying('bgm'));   // second "page load" hits the render cache: no new render, only the small MIDI file is read again (for the playhead in ticks)
       // The manager falls back to the sync render when the library predates the worker path.
       const syncLib = { ...lib };
       delete syncLib.renderMidiToBufferAsync;
@@ -1123,6 +1176,24 @@ else notes.push('RGSS label fallthrough order preserved ok');
       const aborted = await runBattle({ database: database(), troopId: 1, party: [1], records: { 1: { level: 1, classId: 1, hp: 100, mp: 20 } }, items: {}, present: p.present, rng: () => 0, canEscape: true,
         hooks: { onControls: value => { controls = value; }, onStart: async () => { controls.abort(); }, gainGold: amount => { gained.gold += amount; } } });
       checks.push(aborted.outcome === 'escape' && gained.gold === 0 && aborted.exp === 0);
+    }
+    // 9b. Maniac Change Battle Command Ex: taking Escape away at the start of the battle removes it from the party menu; left alone it is offered.
+    {
+      const partyMenus = async removeEscape => {
+        let controls; const offered = []; const p = player(['Fight', 'Attack']);
+        await runBattle({ database: database(), troopId: 1, party: [1], records: { 1: { level: 1, classId: 1, hp: 100, mp: 20 } }, items: {}, present: async request => { if (request.choices) offered.push(request.choices.map(choice => choice.text)); return p.present(request); }, rng: () => 0, canEscape: true,
+          hooks: { onControls: value => { controls = value; }, onStart: async () => { if (removeEscape) controls.setEscape(false); }, gainGold() {} } });
+        return offered[0];
+      };
+      const kept = await partyMenus(false), removed = await partyMenus(true);
+      checks.push(kept.includes('Escape') && !removed.includes('Escape'));   // with only Fight left the party menu is skipped: the first menu is the actor's
+    }
+    // 9c. Maniac Control Battle, "state added" hook: guarding adds the guard state to the actor; the hook receives (is enemy, index, state id) once the action is over.
+    {
+      let controls; const calls = []; const p = player(['Fight', 'Guard']);
+      await runBattle({ database: database(), troopId: 3, party: [1], records: { 1: { level: 1, classId: 1, hp: 100, mp: 20 } }, items: {}, present: p.present, rng: () => 0, canEscape: true,
+        hooks: { onControls: value => { controls = value; }, gainGold() {}, maniacHook: async (type, values) => { calls.push([type, values]); controls.abort(); } } });
+      checks.push(calls.length >= 1 && calls[0][0] === 'setState' && calls[0][1][0] === 0 && calls[0][1][1] === 0 && Number(calls[0][1][2]) > 0);
     }
     // 10. Counter attack, magic reflection, substitute and TP (Game_Action / BattleManager.invokeAction rules).
     {
@@ -1433,6 +1504,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
       project: { database: { actors: { 1: { name: 'Hero', classId: 2 } } } },
       rpgExtra: { party: [1], gold: 100, items: { 5: 2 }, weapons: { 3: 1 }, armors: {}, actors: { 1: { states: [4], skills: [7], equips: { weapon: { id: 3, kind: 'weapon' } }, profile: '', classId: 2 } } },
       facing: 'left',
+      actorRecord: id => ({ 1: { level: 12, hp: 80 } })[id] || { level: 1, hp: 0 },
       currentEvent: { facing: 'up' }
     };
     const runCond = async cond => {
@@ -1442,6 +1514,8 @@ else notes.push('RGSS label fallthrough order preserved ok');
     };
     const condChecks = [
       [await runCond({ partyMember: 1 }) === 'yes', 'party member in party takes then'],
+      [await runCond({ actorStat: { actor: 1, stat: 'level', min: 12 } }) === 'yes' && await runCond({ actorStat: { actor: 1, stat: 'level', min: 13 } }) === 'no', 'actor level at least takes then, below takes else'],
+      [await runCond({ actorStat: { actor: 1, stat: 'hp', min: 80 } }) === 'yes' && await runCond({ actorStat: { actor: 1, stat: 'hp', min: 81 } }) === 'no', 'actor HP at least takes then, below takes else'],
       [await runCond({ partyMember: 2 }) === 'no', 'party member outside party takes else'],
       [await runCond({ facing: 'left' }) === 'yes', 'player facing match takes then'],
       [await runCond({ facing: 'up' }) === 'no', 'player facing mismatch takes else'],
@@ -1571,29 +1645,16 @@ else notes.push('RGSS label fallthrough order preserved ok');
     for (const [ok, label] of transferChecks) if (!ok) fail(`transfer validation: ${label}`);
     if (transferChecks.every(([ok]) => ok)) notes.push(`transfer/save validation ok (${transferChecks.length} checks)`);
   }
-  // Foreground.js mist: the layer pick follows the plugin's switch gates and
-  // the tiling origin follows its zero/loop scroll rates (Karryn's <fgName>).
+  // Parallax/fog tiling origin: `!` zero-parallax images scroll at the full map rate,
+  // a loop flag halves it, an unflagged axis stays screen-fixed.
   {
-    const A = { name: 'Mist_1', zero: false, loopX: true, loopY: false, sx: -1.4, sy: 0, switch: 22, notSwitch: 0, notSwitch2: 0 };
-    const B = { name: 'Mist_2', zero: false, loopX: true, loopY: false, sx: -1.4, sy: 0, switch: 11, notSwitch: 30, notSwitch2: 0 };
-    const switches = new Map();
-    const isOn = id => switches.get(Number(id)) === true;
-    const fgChecks = [
-      [selectForegroundLayer(null, null, isOn) === null, 'no layers selects nothing'],
-      [selectForegroundLayer({ ...A, switch: 0 }, null, isOn) === 'a', 'ungated A layer shows'],
-      [selectForegroundLayer(A, null, isOn) === null, 'gated A layer hides while its switch is off'],
-      [selectForegroundLayer(A, null, id => true) === 'a', 'gated A layer shows once its switch is on'],
-      [selectForegroundLayer(A, B, id => id === 11) === 'b', 'B layer shows when A is off and B is on'],
-      [selectForegroundLayer(A, B, () => false) === null, 'both layers hide when both switches are off'],
-      [selectForegroundLayer(A, B, id => id === 11 || id === 30) === 'a', 'B hide-switch falls back to A like the plugin else-branch'],
-      [selectForegroundLayer(null, B, id => id === 11) === 'b', 'B-only map shows B while its switch is on'],
-      [selectForegroundLayer(null, B, () => false) === null, 'B-only map hides everything while its switch is off'],
-      [foregroundOrigin(false, true, 4, 1, 48) === 240, '`!` zero-foreground scrolls at the full map rate'],
-      [foregroundOrigin(true, false, 4, 1, 48) === 120, 'loop axis scrolls at the half map rate'],
-      [foregroundOrigin(false, false, 4, 1, 48) === 0, 'unflagged axis stays screen-fixed']
+    const originChecks = [
+      [tileOrigin(false, true, 4, 1, 48) === 240, '`!` zero-parallax scrolls at the full map rate'],
+      [tileOrigin(true, false, 4, 1, 48) === 120, 'loop axis scrolls at the half map rate'],
+      [tileOrigin(false, false, 4, 1, 48) === 0, 'unflagged axis stays screen-fixed']
     ];
-    for (const [ok, label] of fgChecks) if (!ok) fail(`foreground mist: ${label}`);
-    if (fgChecks.every(([ok]) => ok)) notes.push(`foreground mist selection and scroll ok (${fgChecks.length} checks)`);
+    for (const [ok, label] of originChecks) if (!ok) fail(`parallax origin: ${label}`);
+    if (originChecks.every(([ok]) => ok)) notes.push(`parallax tiling origin ok (${originChecks.length} checks)`);
   }
   // MZ end to end: a minimal synthetic MZ project (flat root, rmmz_core.js,
   // one MZ 357 plugin call, one MZ-format Effekseer animation entry) converts
@@ -1613,6 +1674,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
       width: 5, height: 5, tilesetId: 1, autoplayBgm: false, autoplayBgs: false,
       bgm: { name: '', volume: 90, pitch: 100, pan: 0 }, bgs: { name: '', volume: 90, pitch: 100, pan: 0 },
       note: '<fgName:Mist_1>\n<fgLoopX:1>\n<fgSx:-1.4>\n<fgName_b:Mist_2>\n<fgLoopX_b:1>\n<fgSwitch_b:11>',
+      parallaxName: 'Mist_1', parallaxLoopX: true, parallaxSx: -1.4,
       data: [...emptyLayer, ...emptyLayer, ...emptyLayer, ...emptyLayer, ...emptyLayer, ...emptyLayer],
       events: [null, {
         id: 1, name: 'EV001', note: '', x: 2, y: 2,
@@ -1659,6 +1721,10 @@ else notes.push('RGSS label fallthrough order preserved ok');
             { code: 333, indent: 0, parameters: [0, 0, 4] }, { code: 334, indent: 0, parameters: [-1] }, { code: 337, indent: 0, parameters: [0, 5, false] }, { code: 232, indent: 0, parameters: [3, 0, 1, 0, 30, 40, 120, 130, 200, 1, 12, true] }, { code: 232, indent: 0, parameters: [4, 0, 0, 1, 7, 8, 100, 100, 255, 0, 0, false] },
             { code: 282, indent: 0, parameters: [2] }, { code: 284, indent: 0, parameters: ['Sky', true, false, 2, 0] },
             { code: 340, indent: 0, parameters: [] }, { code: 342, indent: 0, parameters: [0, 0, 0, 25] },
+            { code: 311, indent: 0, parameters: [0, 0, 0, 0, 50, false] }, { code: 311, indent: 0, parameters: [0, 3, 1, 0, 20, true] },
+            { code: 311, indent: 0, parameters: [1, 7, 0, 1, 5, false] },
+            { code: 313, indent: 0, parameters: [0, 2, 0, 5] }, { code: 314, indent: 0, parameters: [1, 9] },
+            { code: 318, indent: 0, parameters: [0, 0, 0, 12] },
             { code: 0, indent: 0, parameters: [] }
           ],
           moveFrequency: 3, moveRoute: { list: [{ code: 0, parameters: [] }], repeat: false, skippable: false, wait: false },
@@ -1670,7 +1736,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
     writeFileSync(join(mzDir, 'movies', 'intro.webm'), Buffer.from('webm'));
     writeJson('data/Tilesets.json', [null, { id: 1, mode: 0, name: 'Outside', tilesetNames: ['', '', '', '', '', '', '', '', ''], flags: [0] }]);
     writeJson('data/Animations.json', [null, { id: 1, name: 'Hit', effectName: 'Hit' }]);
-    // Foreground art the map note references: a minimal 1x1 PNG each, so the
+    // Parallax art the map references: a minimal 1x1 PNG each, so the
     // referenced-only parallaxes decode runs and flags assets.parallaxes.
     mkdirSync(join(mzDir, 'img', 'parallaxes'), { recursive: true });
     const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
@@ -1698,9 +1764,10 @@ else notes.push('RGSS label fallthrough order preserved ok');
         [mzManifest.compatibility?.commands?.['357']?.status === 'partial', 'MZ 357 classified partial'],
         [mzManifest.compatibility?.plugins?.['MessageRows']?.status === 'unsupported' && !mzManifest.compatibility.plugins.MessageRows.handledBy, 'MZ plugin census covers 357 names (no shipped plugin: unsupported)'],
         [mzEventText.includes('"plugin":"DemoPlugin"') && mzEventText.includes('"params":{"rows":"6"}'), 'MZ 357 keeps its plugin name and args object'],
-        [mzFg.foreground?.name === 'Mist_1' && mzFg.foreground?.loopX === true && mzFg.foreground?.sx === -1.4, 'map <fgName> note parses to settings.foreground'],
-        [mzFg.foregroundB?.name === 'Mist_2' && mzFg.foregroundB?.switch === 11, 'map <fgName_b> note parses to settings.foregroundB with its switch'],
-        [mzManifest.assets?.parallaxes === true, 'referenced foreground art flags assets.parallaxes'],
+        // A plugin's map-note tags stay the plugin's: the converter must not read them (the
+        // Foreground.js removal, docs/removed-shims.md). The map's own parallaxName still flags art.
+        [!mzFg.foreground && !mzFg.foregroundB, 'plugin note tags stay out of the manifest (no settings.foreground)'],
+        [mzManifest.assets?.parallaxes === true, 'the map parallax image flags assets.parallaxes'],
         [mzEventText.includes('"systemFlag":{"key":"menuAccess","value":false}') && mzEventText.includes('"key":"saveAccess"'), '134/135 convert to systemFlag (menu and save access)'],
         [mzEventText.includes('"timer":{"start":90}') && mzEventText.includes('"timer":{"seconds":30,"atLeast":false}'), '124 and the timer condition convert'],
         [mzEventText.includes('"vehicleBoard":true') && mzEventText.includes('"playMovie":{"name":"intro"}') && mzEventText.includes('"returnToTitle":true'), '206, 261 and 354 convert'],
@@ -1713,6 +1780,12 @@ else notes.push('RGSS label fallthrough order preserved ok');
         [existsSync(join(mzOut, 'assets', 'movies', 'intro.webm')), 'a movie named by 261 is copied to assets/movies'],
         [mzEventText.includes('"selectItem":{"variable":"3","itemType":2}') && mzEventText.includes('"rotatePicture":{"id":1,"speed":6}') && mzEventText.includes('"locationInfo":{"variable":"4","info":0,"x":1,"y":2}'), '104, 233 and 285 convert'],
         [mzEventText.includes('"changeEnemyState":{"index":0,"add":true,"state":4}') && mzEventText.includes('"enemyRecoverAll":{"index":-1}') && mzEventText.includes('"changeEnemyTp":{"index":0,"amount":25,"sign":1}') && mzEventText.includes('"abortBattle":true'), '333 is enemy state, 334 recover all, 342 enemy TP, 340 abort'],
+        [mzEventText.includes('"changeHp":{"scope":0,"actor":0,"amount":50,"sign":1,"allowDeath":false}'), '311 fixed id 0 is the entire party (scope 0)'],
+        [mzEventText.includes('"changeHp":{"scope":1,"actor":3,"amount":20,"sign":-1,"allowDeath":true}'), '311 fixed id 3 is one actor (scope 1)'],
+        [mzEventText.includes('"changeHp":{"scope":2,"actor":7,"amount":{"variable":"5"}'), '311 variable designation reads the actor id from a variable (scope 2)'],
+        [mzEventText.includes('"changeState":{"scope":1,"actor":2,"add":true,"state":5}'), '313 fixed id maps to one actor (scope 1)'],
+        [mzEventText.includes('"recoverAll":{"scope":2,"actor":9}'), '314 variable designation maps to scope 2'],
+        [mzEventText.includes('"changeSkill":{"scope":0,"actor":0,"learn":true,"skill":12}'), '318 fixed id 0 is the entire party (scope 0)'],
         [mzEventText.includes('"movePicture":{"id":3,"x":30,"y":40,"scaleX":120,"scaleY":130,"opacity":200,"blendMode":1,"duration":0.2,"wait":true}') && mzEventText.includes('"movePicture":{"id":4,"xVar":"7","yVar":"8"'), '232 reads the parameter layout of the engine: position at 4-5, blend mode 9, duration 10, wait 11, variable designation'],
         [mzEventText.includes('"changeTileset":{"id":2}'), '282 converts to changeTileset'],
         [mzEventText.includes('"changeParallax":{"name":"Sky","loopX":true,"loopY":false,"sx":2,"sy":0}'), '284 converts to changeParallax'],
@@ -2039,6 +2112,7 @@ else notes.push('RGSS label fallthrough order preserved ok');
   expect(autotileSource(2288, 0), { kind: 5, shape: 0, bx: 14, by: 0, table: 'waterfall' }, 'autotileSource A1 waterfall kind');
   if (autotileSource(2298, 0) !== null) fail('autotileSource A1 waterfall shape >= 4 should draw nothing');
   if (autotileDrawOps(2298, 0).length !== 0) fail('autotileDrawOps A1 waterfall shape >= 4 should emit no ops');
+  globalThis.mwg ??= await import('@datamoc/mwg');   // the player reads the autotile tables from the library global, which only a browser page sets
   // A2 table-tile self composite: FLOOR shape 8 holds a qy=1 quad, so a flagged
   // table tile (4072, kind 42) emits the extra front-face op; unflagged stays 4.
   const tableFlags = [];
@@ -2161,12 +2235,18 @@ try {
     }
     return Buffer.from(out);
   };
-  const route = steps => O('RPG::MoveRoute', { '@repeat': false, '@skippable': false,
+  const route = (steps, options = {}) => O('RPG::MoveRoute', { '@repeat': false, '@skippable': false, ...options,
     '@list': steps.map(([code, parameters]) => O('RPG::MoveCommand', { '@code': code, '@parameters': parameters })) });
   const pageOf = (list, graphic) => O('RPG::Event::Page', {
     '@condition': O('RPG::Event::Page::Condition', {}),
     '@graphic': graphic || O('RPG::Event::Page::Graphic', {}),
     '@move_type': 0, '@trigger': 0, '@list': list });
+  const customRoutePage = () => {
+    const page = pageOf([]);
+    page.ivars['@move_type'] = 3;
+    page.ivars['@move_route'] = route([[1, []], [45, ['$game_switches[11] = true']]], { '@repeat': true });
+    return page;
+  };
   const buildFixture = (dir, engine, unsupportedXpShapes = false) => {
     const isAce = engine === 'ace';
     const isVx = engine === 'vx';
@@ -2203,7 +2283,10 @@ try {
       cmd(126, [5, 0, 0, 3], 1), cmd(411, [], 0), cmd(125, [1, 0, 50], 1), cmd(412, [], 0),
       cmd(212, [-1, 3, true]), cmd(213, [0, 1, false]),
       cmd(122, [1, 2, 0, 0, 10]), cmd(122, [5, 5, 1, 7, 0]), cmd(122, [6, 6, 0, 7, 1]),
-      cmd(129, [2, 0, 0]), cmd(314, [0, 0]), cmd(313, [0, 1, 0, 5]),
+      ...Array.from({ length: 6 }, (_, op) => cmd(122, [20 + op * 2, 21 + op * 2, op, 1, 9])),
+      cmd(129, [2, 0, 0]), cmd(314, [0, 0]), cmd(313, [0, 1, 0, 5]), cmd(241, [audioFile('Field')]),
+      cmd(isVxLike ? 205 : 209, [0, route([[1, []], [29, [5]], [35, []], [39, []], [44, [audioFile('Step')]], [45, ['$game_switches[9] = true']]])]),
+      cmd(isVxLike ? 205 : 209, [2, route([[10, []], [16, []], [38, []]])]),
       cmd(102, [['Yes', 'No'], -1]), cmd(402, [0, 'Yes']), cmd(402, [1, 'No']), cmd(403, []), cmd(404, []),
       cmd(301, isVxLike ? [0, 7, true, false] : [7, true, false]),
       cmd(355, ['$game_variables[3] = 7']),
@@ -2213,14 +2296,17 @@ try {
       cmd(205, [-1, route([[1, []]])]), cmd(505, []),
       cmd(230, [30]), cmd(214, []), cmd(203, [-1, 0, 2, 3, 2]), cmd(204, [2, 5, 4]),
       cmd(202, [0, 0, 1, 4, 5]), cmd(236, [1, 5, 60]),
+      // Actor/enemy/system commands: Ace is [scope, actor, ...] (MV's), VX one actor id (0 = party).
+      cmd(311, isAce ? [0, 3, 1, 0, 20, false] : [3, 1, 0, 20, false]), cmd(354, []), cmd(331, [0, 0, 0, 5, false]), cmd(206, []),
       cmd(302, [0, 5, 0, 100]), cmd(605, [1, 3, 0, 200]), cmd(303, [1, 8]),
-      cmd(211, [0, 0]), cmd(106, [20]));
+      cmd(124, [0, 90]), cmd(124, [1]), cmd(132, [audioFile('Battle')]), cmd(133, [audioFile('Victory')]),
+      cmd(134, [0]), cmd(135, [1]), cmd(136, [0]), cmd(211, [0]), cmd(211, [1]), cmd(233, [3, -4]), cmd(106, [20]));
     else list.push(
       cmd(209, [-1, route([[1, []]])]), cmd(509, []),
       cmd(106, [20]), cmd(116, []), cmd(208, [0]), cmd(104, [2, 0]),
       cmd(105, [2, false]), cmd(405, ['scroll line']),
       cmd(123, ['A', 0]), cmd(125, [1, 1, 7]), cmd(202, [-1, 0, 2, 4, 6]),
-      cmd(204, [1, 'Fog', 0, 200, 0, 100, 1, -1]));
+      cmd(204, [1, 'Fog', 0, 200, 0, 100, 1, -1]), cmd(205, [[-60, -20, 0, 0], 40]), cmd(231, [3, 'Glow', 0, 0, 10, 20, 100, 100, 255, 1]));
     if (!isVxLike && unsupportedXpShapes) list.push(cmd(202, [0, 2, 1, 4, 6]), cmd(204, [2, 'Arena']));
     const mapIv = {
       '@width': 6, '@height': 5,
@@ -2230,12 +2316,19 @@ try {
       // A label nested in a branch, jumped to from the page's end: it becomes its own passage.
       [2, O('RPG::Event', { '@id': 2, '@name': 'Jumper', '@x': 0, '@y': 0, '@pages': [pageOf([
         cmd(111, [0, 1, 0], 0), cmd(118, ['inner'], 1), cmd(101, ['in'], 1), cmd(401, ['in'], 1), cmd(412, [], 0),
-        cmd(101, ['after']), cmd(401, ['after']), cmd(119, ['inner'])])] })]]),
+        cmd(101, ['after']), cmd(401, ['after']), cmd(119, ['inner'])])] })],
+      [3, O('RPG::Event', { '@id': 3, '@name': 'Route gap', '@x': 0, '@y': 0, '@pages': [pageOf([
+        cmd(isVxLike ? 205 : 209, [0, route([[43, [1]]])]),
+        cmd(isVxLike ? 205 : 209, [2, route([[1, []], [15, [30]], [18, []], [45, ['Graphics.update']]], { '@repeat': true, '@skippable': true, '@wait': true })]),
+        cmd(isVxLike ? 205 : 209, [0, route([[27, [1]]], { '@repeat': true })])])] })],
+      [4, O('RPG::Event', { '@id': 4, '@name': 'Custom route', '@x': 0, '@y': 0, '@pages': [customRoutePage()] })]]),
       '@encounter_list': [3, 5], '@encounter_step': 20,
       '@bgm': audioFile('Town1'), '@autoplay_bgm': true, '@bgs': audioFile(''), '@autoplay_bgs': false
     };
     if (isAce) mapIv['@tileset_id'] = 1;
     else if (!isVx) mapIv['@tileset_id'] = 0;
+    if (isVxLike) Object.assign(mapIv, { '@parallax_name': 'Sky', '@parallax_loop_x': true, '@parallax_loop_y': false,
+      '@parallax_sx': -2, '@parallax_sy': 3, '@parallax_show': false });
     write('Map001', O('RPG::Map', mapIv));
     const libScripts = [[1, isAce ? 'AceLib' : 'VXLib', 'class Game_VX\nend\n']];
     // The game sets its own screen size from a constant: the converter resolves it (XP only here, so VX/Ace keep
@@ -2244,6 +2337,10 @@ try {
     writeFileSync(join(dir, 'Data', 'Scripts' + ext), scriptsFile(libScripts));
     mkdirSync(join(dir, 'Graphics', 'Characters'), { recursive: true });
     writeFileSync(join(dir, 'Graphics', 'Characters', 'Hero.png'), png(isVxLike ? 96 : 128, isVxLike ? 128 : 192));
+    if (isVxLike) {
+      mkdirSync(join(dir, 'Graphics', 'Parallaxes'), { recursive: true });
+      writeFileSync(join(dir, 'Graphics', 'Parallaxes', 'Sky.png'), png(32, 32));
+    }
     if (!isVxLike) {
       mkdirSync(join(dir, 'Graphics', 'Titles'), { recursive: true });
       writeFileSync(join(dir, 'Graphics', 'Titles', 'title.png'), png(32, 32));
@@ -2276,6 +2373,55 @@ try {
         check(false, `${engine} fixture manifest validates (${String(error.stderr || error.message).slice(0, 200)})`);
       }
       converted[engine] = JSON.parse(readFileSync(join(to, 'mwgp.json'), 'utf8'));
+      const commands = converted[engine].maps[0].mwgEvents[0].pages[0].commands;
+      const allCommands = [];
+      (function walk(list) { for (const c of list || []) { allCommands.push(c); walk(c.then); walk(c.else); for (const b of c.branches || []) walk(b); walk(c.cancelBranch); } })(commands);
+      const variableCommands = commands.filter(c => Number(c.copyVariable ?? c.modifyVariable?.target) >= 20
+        && Number(c.copyVariable ?? c.modifyVariable?.target) <= 31);
+      const expected = Array.from({ length: 6 }, (_, op) => [20 + op * 2, 21 + op * 2].map(id => op === 0
+        ? { copyVariable: String(id), variable: '9' }
+        : { modifyVariable: { target: String(id), operation: ['add', 'subtract', 'multiply', 'divide', 'modulo'][op - 1], operand: { variable: '9' }, semantics: 'ruby' } })).flat();   // RGSS division and modulo follow Ruby
+      check(JSON.stringify(variableCommands) === JSON.stringify(expected), `${engine} variable operands preserve all six operations across a range`);
+      check(allCommands.some(c => c.playBgm?.name === 'Field' && c.playBgm.volume === 90), `${engine} decodes marshalled audio parameters`);
+      const hasRouteCommand = value => allCommands.some(c => JSON.stringify(c) === JSON.stringify(value));
+      const routeExpected = [
+        { move: { target: 'event:1', steps: [{ dx: 0, dy: 1 }] } },
+        { routeOption: { target: 'event:1', option: 'speed', value: 5 } },
+        { routeOption: { target: 'event:1', option: 'directionFix', value: true } },
+        { setTransparent: { target: 'event:1', value: true } },
+        { sound: { name: 'Step', volume: 90, pitch: 100, pan: 0 } },
+        { move: { target: 'event:2', steps: [{ toward: true }] } },
+        { turn: { target: 'event:2', direction: 'down' } },
+        { routeThrough: { target: 'event:2', value: false } }
+      ];
+      check(routeExpected.every(hasRouteCommand), `${engine} routes preserve event targets, options and marshalled sound`);
+      check(allCommands.some(c => c.script === '$game_switches[9] = true' && typeof c.js === 'string'), `${engine} forced route script is transpiled`);
+      const gapCommands = converted[engine].maps[0].mwgEvents.find(e => String(e.id) === '3')?.pages[0].commands || [];
+      check(gapCommands.some(c => c.unsupported?.code === (engine === 'xp' ? 209 : 205) && c.unsupported.kind === 43), `${engine} unsupported route blending stays loud`);
+      const repeated = gapCommands.find(c => c.move?.repeat)?.move;
+      check(repeated?.target === 'event:2' && repeated.skippable === true && repeated.wait === (engine !== 'xp')
+        && JSON.stringify(repeated.steps.slice(0, 3)) === JSON.stringify([{ dx: 0, dy: 1 }, { wait: engine === 'xp' ? 1.5 : 0.5 }, { turn: 'right' }])
+        && repeated.steps[3]?.script?.source === 'Graphics.update' && repeated.steps[3].script.async === true
+        && repeated.steps[3].script.js.includes('await'), `${engine} repeats movement routes including asynchronously lifted script steps: ${JSON.stringify(repeated)}`);
+      check(gapCommands.some(c => c.unsupported?.kind === 99), `${engine} mixed repeating route warns`);
+      const custom = converted[engine].maps[0].mwgEvents.find(e => String(e.id) === '4')?.pages[0].movement?.route?.steps;
+      check(custom?.[1]?.script?.source === '$game_switches[11] = true' && typeof custom[1].script.js === 'string', `${engine} autonomous route script is transpiled`);
+      if (engine !== 'xp') {
+        const mapData = converted[engine].maps[0].data;
+        check(mapData.parallaxName === 'Sky' && mapData.parallaxLoopX === true && mapData.parallaxLoopY === false
+          && mapData.parallaxSx === -2 && mapData.parallaxSy === 3 && mapData.parallaxShow !== false
+          && converted[engine].assets.parallaxes === true && existsSync(join(to, 'assets', 'img', 'parallaxes', 'Sky.png')),
+        `${engine} map parallax and art convert even when its editor preview is disabled`);
+        const has = value => allCommands.some(c => JSON.stringify(c) === JSON.stringify(value));
+        const expectedCommands = [{ timer: { start: 90 } }, { timer: { stop: true } },
+          { systemFlag: { key: 'battleBgm', value: { name: 'Battle', volume: 90, pitch: 100, pan: 0 } } },
+          { systemFlag: { key: 'victoryMe', value: { name: 'Victory', volume: 90, pitch: 100, pan: 0 } } },
+          { systemFlag: { key: 'saveAccess', value: false } }, { systemFlag: { key: 'menuAccess', value: true } },
+          { systemFlag: { key: 'encounterAccess', value: false } }, { setTransparent: true }, { setTransparent: false },
+          { rotatePicture: { id: 3, speed: -4 } }];
+        const missing = expectedCommands.filter(c => !has(c));
+        check(!missing.length, `${engine} timer, system flags, transparency and picture rotation convert; missing ${JSON.stringify(missing)}`);
+      }
     }
     const strongly = (cond, label) => check(!!cond, label);
     const xpGaps = join(fixtureRoot, 'xp-gaps'), xpGapsOut = join(fixtureRoot, 'xp-gaps-out');
@@ -2321,9 +2467,12 @@ try {
       strongly(one(c => c.changeParty?.actorId === 2) !== undefined, 'VX 129 changes the party');
       strongly(one(c => c.recoverAll) !== undefined, 'VX 314 recovers the party');
       strongly(one(c => c.choices && c.cancelBranch) !== undefined, 'VX choices keep branches');
-      strongly(JSON.stringify(loud) === JSON.stringify(['106:0', '211:0', '313:0']), 'VX unknowns stay loud (106/211/313)');
+      strongly(JSON.stringify(loud) === JSON.stringify(['106:0']), `VX unknowns stay loud (106), got ${JSON.stringify(loud)}`);
+      strongly(one(c => c.changeState) !== undefined, 'VX 313 changes the state');
+      strongly(JSON.stringify(one(c => c.changeHp)?.changeHp) === JSON.stringify({ scope: 1, actor: 3, amount: 20, sign: -1, allowDeath: false }), `VX/Ace 311 hurts actor 3, got ${JSON.stringify(one(c => c.changeHp))}`);
+      strongly(one(c => c.returnToTitle) !== undefined && one(c => c.vehicleBoard) !== undefined && one(c => c.changeEnemyHp)?.changeEnemyHp?.amount === 5, 'VX/Ace 354, 206 and 331 convert');
       const report = m.compatibility.commands;
-      strongly(report['205']?.status === 'supported' && report['214']?.status === 'supported'
+      strongly(report['205']?.status === 'partial' && report['214']?.status === 'supported'
         && report['230']?.status === 'supported' && report['505']?.status === 'supported'
         && report['111']?.status === 'supported' && report['122']?.status === 'supported'
         && report['301']?.status === 'partial', 'VX compatibility report classifies');
@@ -2349,9 +2498,9 @@ try {
       strongly(one(c => c.vehicleLocation?.mapId === 1) !== undefined, 'Ace 202 places the vehicle');
       strongly(one(c => c.battle?.troopId === 7) !== undefined, 'Ace 301 designates the troop');
       strongly(one(c => typeof c.script === 'string' && typeof c.js === 'string') !== undefined, 'Ace scripts transpile');
-      strongly(JSON.stringify(loud) === JSON.stringify(['106:0', '211:0', '313:0']), 'Ace unknowns stay loud (106/211/313)');
+      strongly(JSON.stringify(loud) === JSON.stringify(['106:0']), `Ace unknowns stay loud (106), got ${JSON.stringify(loud)}`);
       const report = m.compatibility.commands;
-      strongly(report['205']?.status === 'supported' && report['214']?.status === 'supported'
+      strongly(report['205']?.status === 'partial' && report['214']?.status === 'supported'
         && report['230']?.status === 'supported' && report['301']?.status === 'partial', 'Ace compatibility report classifies');
     }
     if (converted.xp) {
@@ -2381,6 +2530,8 @@ try {
       strongly(m.titleScreen?.title1 === 'title' && m.titleScreen?.drawTitle === false && m.titleScreen?.assets?.kind === 'decoded' && !m.titleScreen?.kind, 'XP stock title uses System title_name');
       strongly(m.display.width === 512 && m.display.height === 384, "XP screen size comes from the game's own resize_screen constant");
       strongly(!m.playerMetadata, 'XP manifest carries no framework player metadata');
+      strongly(JSON.stringify(one(c => c.mapSettings?.kind === 'fogTone')?.mapSettings?.tone) === JSON.stringify([-60, -20, 0, 0]) && m.compatibility.commands['205']?.status === 'supported', 'XP 205 tints the fog and is classified supported');
+      strongly(one(c => c.picture?.name === 'Glow')?.picture?.blendMode === 1, 'XP 231 keeps the additive blend');
       strongly(!converted.vx?.titleScreen && !converted.ace?.titleScreen, 'VX/Ace fixtures without title art keep the generic title');
       strongly(m.compatibility.commands['123']?.status === 'supported'
         && m.compatibility.commands['125']?.status === 'supported'

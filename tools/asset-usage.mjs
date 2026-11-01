@@ -134,7 +134,6 @@ export function auditMvAssetUsage({ gameRoot, maps, system, database, commonEven
     const data = map.data;
     tileset(data.tilesetId, context);
     reference('img/parallaxes', data.parallaxName, context);
-    for (const layer of [data.settings?.foreground, data.settings?.foregroundB]) reference('img/parallaxes', layer?.name, context);
     reference('audio/bgm', data.bgm?.name, context, !data.autoplayBgm);
     reference('audio/bgs', data.bgs?.name, context, !data.autoplayBgs);
     if (data.battleback1Name || data.battleback2Name) mapBattlebacks.push({ map, context, data });

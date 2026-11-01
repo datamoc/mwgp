@@ -29,16 +29,16 @@ Maniac_*/EasyRpg_* patch codes 3000+/2000+ stay loud by policy).
 | 10130 Change Face Graphic | converted | face persists across the page's messages like the engine's message system; right-position/flip not reproduced (partial) |
 | 10140 Show Choice (+20140/20141) | converted | per-option branches, like MV |
 | 10150 Input Number | converted | digits = p[0], variable = p[1] (was reversed before this pass) |
-| 10210 Control Switches | converted | on/off; toggle (2) is loud |
-| 10220 Control Variables | converted | fixed this pass: the real layout is [targetMode, first, last, op, operandType, val1, val2] — the previous converter read op/type/value from p[2]/p[3]/p[4] and silently wrote wrong values into wrong variables. Now: set/add/sub/mult/div/mod; operands constant, variable, random, item/weapon/armor count, and the "Other" counters (gold, timer, party size, saves, battles, wins, escapes) and the player's map position. Indirect targets/values and actor-stat reads are loud |
-| 10230 Timer Operation | converted | start/stop; the 2003 second timer (p[5]) is loud — the player runs one timer |
+| 10210 Control Switches | converted | real `[targetMode, first, last, mode]` layout (single/range, on/off/toggle cascade); variable-target switches (mode 2) are loud |
+| 10220 Control Variables | converted | fixed this pass: the real layout is [targetMode, first, last, op, operandType, val1, val2] — the previous converter read op/type/value from p[2]/p[3]/p[4] and silently wrote wrong values into wrong variables. Now: set/add/sub/mult/div/mod; operands constant, variable, random, item/weapon/armor count, and the "Other" counters (gold, timers, party size, saves, battles, wins, defeats, escapes) and the player's map position. actor-stat reads (kind 5: level/exp/hp/mp/max/params/equipment, Maniac 15+ stays loud), event data (kind 6) and item/weapon/armor counts (kind 4) convert; "Other" (kind 7) reads p[5] per EasyRPG (0 gold, 1 timer, 2 party, 3 saves, 4 battles, 5 wins, 6 defeats, 7 escapes, 9 second timer; 8 MIDI ticks and 10+ Maniac stay loud). Indirect targets/values, enemy/battle operands and vehicles stay loud |
+| 10230 Timer Operation | converted | set/start/stop convert, including the 2003 second timer id (own rpgExtra slot, own display band, own operand reads; conditions read the named timer, kind 10 reads the second) |
 | 10310 Change Gold | converted | |
 | 10320 Change Items | converted | fixed: id is p[2] (not p[0]); unified-id classification picks `changeItem`/`changeWeapon`/`changeArmor` |
 | 10330 Change Party Member | converted | fixed: actor id is p[2]; add/remove from p[0] |
 | 10410 Change Exp | converted | via `changeActorStat` exp; level-up messages not shown (partial) |
 | 10420 Change Level | converted | |
 | 10430 Change Parameters | converted | via `changeActorStat` param (bonus) |
-| 10440 Change Skills | converted | learn/forget; variable skill id is loud |
+| 10440 Change Skills | converted | learn/forget, direct or variable skill id; Maniac-only indirect/switch ids are loud |
 | 10450 Change Equipment | converted | specific item (classified) and remove-from-slot; optimal equip (2/3) and party-wide scope are loud |
 | 10460 Change HP | converted | with allow-death flag |
 | 10470 Change SP | converted | via `changeActorStat` mp |
@@ -61,7 +61,7 @@ Maniac_*/EasyRpg_* patch codes 3000+/2000+ stay loud by policy).
 | 10840 Enter/Exit Vehicle | converted | `vehicleBoard` (boards or leaves at the player's cell, like MV 206) |
 | 10850 Set Vehicle Location | converted | direct coordinates only |
 | 10860 Change Event Location | converted | via `relocate` (player, self or event:<id>); the 2003 facing rides only for the player |
-| 10870 Trade Event Locations | loud | no swap vocabulary |
+| 10870 Trade Event Locations | converted | `swapEvents {a, b}` (player, this event or event id; variable ids and vehicles are loud) |
 | 10910/10920 Store Terrain ID / Event ID | loud | `locationInfo` has terrain/tile/region, not these (rare) |
 | 11010/11020 Erase/Show Screen | converted | `screenFade` out/in; the 20 transition shapes render as the standard fade (same as MV 221/222) |
 | 11030 Tint Screen | converted | tenths → seconds |
@@ -91,17 +91,23 @@ Maniac_*/EasyRpg_* patch codes 3000+/2000+ stay loud by policy).
 | 11820/11840/11930/11960 Access Flags | converted | `systemFlag` saveAccess/menuAccess (honoured) and teleportAccess/escapeAccess (stored) |
 | 11910 Open Save Menu | converted | `menu: 'save'` |
 | 11950 Open Main Menu | converted | `menu: 'menu'` |
-| 12010 Conditional Branch | converted | corrected this pass (the old table had timer/gold/item on the wrong codes): 0 switch, 1 variable (6 operators), 2 timer, 3 gold, 4 item (negation swaps the branches), 5 actor (in party, name, skill learned, state; level/hp comparisons and "is equipped" are loud), 6 facing (hero/this event), 7 vehicle in use; BGM-looped and decision-key triggers are loud |
-| 12110 Label / 12120 Jump to Label | converted | top-level labels split the page into story passages; gotos follow them; nested labels and gotos inside inlined common events are loud |
+| 12010 Conditional Branch | converted | corrected this pass (the old table had timer/gold/item on the wrong codes): 0 switch, 1 variable (6 operators), 2 timer, 3 gold, 4 item (negation swaps the branches; owned plus party-equipped across all three stores, like the engine total), 5 actor (in party, name, skill learned, state, level/hp, equipped; records seed the database starting loadout), 6 facing (hero/this event), 7 vehicle in use, 10 second timer; BGM-looped and decision-key triggers are loud |
+| 12110 Label / 12120 Jump to Label | converted | top-level labels split the page into story passages; gotos follow them; a jump whose target label is nowhere in its list is an engine no-op (EasyRPG searches the frame only) and converts to nothing |
 | 12210/12220/22210 Loop, Break | converted | |
 | 12310/12320/12420/12510 End Event, Erase Event, Game Over, Return to Title | converted | |
 | 12330 Call Event | partial | common-event calls inline (like 1005); map-event-page calls and indirect ids are loud — no "run another event's page" vocabulary |
 | 13110-13130 Change Monster HP/MP/Condition | converted | battle-only, via changeEnemyHp/Mp/State |
 | 13150 Show Hidden Monster | converted | `enemyAppear` |
 | 13210 Change Battle BG | converted | `systemFlag battleback` |
+| 13260 Show Battle Animation (battle) | converted | enemy targets via `enemyAnimation` (troop index, -1 all); 2k3 allied targets are loud |
+| 13310 Conditional Branch (battle) (+23310/23311) | converted | switch/variable arms map to the native `if` (MV operator order); can-act and battle-flow arms stay an explicit unsupported marker, else/end absorbed like 12010 |
 | 13410 Terminate Battle | converted | `abortBattle` |
-| 1008 Change Class (2003) | converted | single actor; keep-exp from the stat mode; party-wide/variable actors are loud |
-| 1006 Force Flee, 1007 Enable Combo, 1009 Change Battle Commands (2003) | loud | battle-internal commands with no runner equivalent |
+| 1008 Change Class (2003) | converted | single actor, whole party or variable actor; keep-exp from the stat mode |
+| 1006 Force Flee (2003) | converted | party → `abortBattle`, enemies → `enemyFlee` (escaped enemies count as gone); the pincer/surround condition control is ignored |
+| 1007 Enable Combo, 1009 Change Battle Commands (2003) | converted | `systemFlag battleCombo:<actor>` / `battleCommand:<cmd>` (stored; the runner has no 2k3 battle-row model) |
+| 5001 Open Load Menu | converted | `menu: 'load'` — the same file window as MV 352 (Shadow's Penance issues one) |
+| 5002 Exit Game | converted | `returnToTitle`: a browser tab has no process to quit, so the title screen is the playable equivalent |
+| 5003 Toggle ATB Mode | converted | `systemFlag atbMode=toggle` (stored; the runner is turn-based — Shadow's Penance toggles it twice) |
 | 20000s/Maniac_*/EasyRpg_* (patches) | loud | patch extensions stay explicit markers by policy |
 
 ### Database, maps and audio
@@ -123,6 +129,10 @@ Maniac_*/EasyRpg_* patch codes 3000+/2000+ stay loud by policy).
 - Event commands: the XP command set converts through the same vocabulary; the
   Ace (`.rvdata2`) and VX (`.rvdata`) databases map to MV-shaped tables, so
   battles and menus use the real runner (`convertAceDatabase`/`convertVxDatabase`).
+- Control Variables (122), with another variable as operand, now preserves set,
+  add, subtract, multiply, divide and modulo for each target in a range. The
+  synthetic XP/VX/Ace converter fixtures exercise all six forms; runtime numeric
+  edge cases such as negative division and modulo still need verification.
 - Call Script (355/655) and script conditions transpile per snippet (Ruby2JS);
   the game's own Ruby library transpiles unit-by-unit (`rubyLibrary`); the async
   lift makes frame-waiting scripts work. Coverage for the installed Essentials

@@ -11,7 +11,7 @@ import { shiftTrailingBlock, bindYieldToBlock, emptyListForGlobalMatch, attachCo
 import { lowerRuby, liftBlocking } from './rgss-async.mjs';
 import { resolveInitializeAliases } from './rgss-initialize-alias.mjs';
 import { collidingPredicates, setPredicateRenames, renamePredicates } from './rgss-predicates.mjs';
-import { rubyFormat } from '../src/player/rgss-script.js';
+import { rubyFormat, rubySliceBang } from '../src/player/rgss-script.js';
 
 const passed = [];
 const check = (condition, label) => { if (!condition) { console.error(`FAIL: ${label}`); process.exit(1); } passed.push(label); };
@@ -328,6 +328,51 @@ check(rubyFormat('%{a}-%<b>03d', [{ a: 'x', b: 7 }]) === 'x-007', 'format named 
   const pre = { target: null, fields: null, set(t, k, v) { if (this.target !== t) { this.target = t; this.fields = {}; } this.fields[k] = v; }, self(t) { return this.target === t && this.fields ? this.fields : {}; }, apply(o, t) { if (this.fields && this.target === t) { const f = this.fields; this.target = null; this.fields = null; Object.assign(o, f); } } };
   const out = new Function('__RUBY_SKIP', '__RUBY_PRE', lowered + '; return new B(1, { owner: i => "owner" + i }, 7).seen;')({ on: false }, pre);
   check(out === 'owner7', 'the parent constructor sees a field computed from another field before super');
+}
+
+// 4v. An alias of an inherited setter keeps working: the override's bare alias call stores through the parent, not a stub.
+{
+  const nl = String.fromCharCode(10);
+  const scripts = [
+    { name: 'FakeAlias', source: ['class FakeWindow < Window', '  alias native_set back_opacity=', '  def back_opacity=(value)', '    native_set(value)', '  end', 'end', ''].join(nl) }
+  ];
+  const js = transpileUnit(indexScripts(scripts).units.get('FakeWindow'));
+  check(/\(super\.back_opacity = value\)/.test(js), 'a bare alias call inside the overriding setter becomes a parent setter assignment');
+  check(!/(?<![\w$.:])native_set\s*\(/.test(js), 'no bare alias call remains');
+  const { createRgssClasses } = await import('../src/player/rgss-classes.js');
+  const warned = [];
+  const classes = createRgssClasses({ warnOnce: name => warned.push(name) });
+  const scope = { Window: classes.Window, __RUBY_PRE: { set() {}, apply() {} } };
+  const FakeWindow = new Function('scope', `with (scope) { ${js}; return FakeWindow; }`).call(scope, scope);
+  const w = new FakeWindow(0, 0, 10, 10);
+  w.back_opacity = 7;
+  check(w.back_opacity === 7, 'the parent setter stores the value natively');
+  check(!warned.includes('native_set'), 'no stub warning for the alias call');
+}
+
+// 4w. Ruby `slice!` with a regexp (the game's word-wrap loop passes a capture index) deletes the whole match and returns the capture.
+{
+  const re = /\n|[^ \r\t\f\n\-]*\-+|(\S*([ \r\t\f]?))/;
+  let text = 'What will TAMATOO do?';
+  const chunks = [];
+  let piece;
+  while ((piece = rubySliceBang(text, v => { text = v; }, re, 1)) != null) {
+    if (piece === '') break;
+    chunks.push(piece);
+  }
+  check(JSON.stringify(chunks) === JSON.stringify(['What ', 'will ', 'TAMATOO ', 'do?']) && text === '', 'a regexp slice! tokenizes the prompt and consumes the string');
+  let missing = 'abc';
+  check(rubySliceBang(missing, v => { missing = v; }, /z+/) === null && missing === 'abc', 'a regexp slice! with no match returns nil and keeps the string');
+  let named = 'key=value';
+  check(rubySliceBang(named, v => { named = v; }, /(?<k>\w+)=(?<v>\w+)/, 'v') === 'value' && named === '', 'a named-capture slice! returns the capture and deletes the match');
+  let lit = 'hello world';
+  check(rubySliceBang(lit, v => { lit = v; }, 'o w') === 'o w' && lit === 'hellorld', 'a string slice! removes the first occurrence');
+  let absent = 'hello';
+  check(rubySliceBang(absent, v => { absent = v; }, 'z') === null && absent === 'hello', 'a missing string slice! returns nil');
+  let num = 'hello';
+  check(rubySliceBang(num, v => { num = v; }, 1, 2) === 'el' && num === 'hlo', 'a start/length slice! still cuts by index');
+  const arr = [1, 2, 3];
+  check(JSON.stringify(rubySliceBang(arr, null, 0, 1)) === '[1]' && JSON.stringify(arr) === '[2,3]', 'an array slice! still splices in place');
 }
 
 console.log(JSON.stringify(passed));

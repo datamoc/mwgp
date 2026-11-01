@@ -6,21 +6,33 @@ import { chooseDirections, chooseRm2kDirections, DEFAULT_FREQUENCY, DEFAULT_SPEE
 import { canEncounter, encounterProgress, encounterStepCount, followerStep, isDashing, moveSpeedFor, pickTroop } from './map-rules.js';
 import { WeatherLayer } from './weather.js';
 import { createMapEngine } from './map-engine.js';
-import { runBattle, createPicker, expForLevel, actorParamBase, partyAbilities } from './battle.js';
+import { ActorBattler, runBattle, createPicker, expForLevel, actorParamBase, partyAbilities } from './battle.js';
 
 import { runMenu } from './menu.js';
 import { runShop } from './shop.js';
-import { chipsetAutotileIds, chipsetFillCellFor, chipsetTileQuads, ATLAS_BASE as CHIPSET_ATLAS_BASE, CHIPSET_COLS } from './chipset.js';
+import { chipsetAutotileIds, chipsetCellFor, chipsetFillCellFor, chipsetFrameFor, chipsetTileQuads, ATLAS_BASE as CHIPSET_ATLAS_BASE, CHIPSET_COLS } from './chipset.js';
 import { runNumberInput, runNameInput } from './entry.js';
 import { stagePositions } from './formation.js';
 
 // Event page triggers the scene can never fire (an editor typo or a hand-edited manifest): like every
 // unknown vocabulary entry it warns loudly once per page instead of dropping the page in silence.
 const KNOWN_TRIGGERS = new Set(['action', 'touch', 'eventTouch', 'autorun', 'parallel']);
+const rubyDivide = (left, right) => {
+  if (right === 0) throw new RangeError('divided by 0');
+  return Number.isInteger(left) && Number.isInteger(right) ? Math.floor(left / right) : left / right;
+};
+const rubyModulo = (left, right) => {
+  if (right === 0) throw new RangeError('divided by 0');
+  return ((left % right) + right) % right;
+};
 // Cells per frame of a walking character (a dash doubles it, see map-rules.js).
 const PLAYER_MOVE_SPEED = 6;
 // Tileset flag bits shared by the map rules (bush 0x40 is read in the encounter code).
+// Picture blend modes, per engine family: MV/MZ's Game_Picture.blendMode is 0 normal, 1 additive,
+// 2 multiply, 3 screen; XP, VX, Ace and 2000/2003 use the RGSS blend types 0 normal, 1 addition,
+// 2 subtraction (mwg's Picture registers Pixi's `subtract` mode when it is asked for).
 const PICTURE_BLEND_MODES = ['normal', 'add', 'multiply', 'screen'];
+const PICTURE_BLEND_MODES_RGSS = ['normal', 'add', 'subtract'];
 const TILE_FLAG_LADDER = 0x20;
 const VEHICLE_BOAT_BIT = 0x200, VEHICLE_SHIP_BIT = 0x400, VEHICLE_AIRSHIP_BIT = 0x800;
 const TILE_FLAG_COUNTER = 0x80;
@@ -202,6 +214,17 @@ function createDialogueBox(mwg, options) {
     body.showProgressive(box.pageText, options.speed ?? 40);
   };
   const update = box.update.bind(box);
+  let revealedCharacters = 0;
+  let revealedPageIndex = box.pageIndex;
+  const updateReveal = body.updateReveal.bind(body);
+  body.updateReveal = dt => {
+    if (revealedPageIndex !== box.pageIndex) { revealedPageIndex = box.pageIndex; revealedCharacters = 0; }
+    const done = updateReveal(dt);
+    const now = Number(body.reveal?.revealed) || 0;
+    for (let index = revealedCharacters; index < now; index++) options.onCharacter?.(index);
+    revealedCharacters = now;
+    return done;
+  };
   box.update = dt => {
     body.updateReveal(dt);
     update(dt);
@@ -271,6 +294,14 @@ async function loadRubyImages(project) {
 }
 
 const SLOT_COUNT = 5;
+// The browser key codes (KeyboardEvent.code) behind a Windows virtual-key code, for the keys a game plausibly reads.
+function virtualKeyCodes(vk) {
+  if (vk >= 65 && vk <= 90) return [`Key${String.fromCharCode(vk)}`];
+  if (vk >= 48 && vk <= 57) return [`Digit${vk - 48}`];
+  if (vk >= 96 && vk <= 105) return [`Numpad${vk - 96}`];
+  if (vk >= 112 && vk <= 123) return [`F${vk - 111}`];
+  return ({ 8: ['Backspace'], 9: ['Tab'], 13: ['Enter', 'NumpadEnter'], 16: ['ShiftLeft', 'ShiftRight'], 17: ['ControlLeft', 'ControlRight'], 18: ['AltLeft', 'AltRight'], 27: ['Escape'], 32: ['Space'], 33: ['PageUp'], 34: ['PageDown'], 35: ['End'], 36: ['Home'], 37: ['ArrowLeft'], 38: ['ArrowUp'], 39: ['ArrowRight'], 40: ['ArrowDown'], 45: ['Insert'], 46: ['Delete'] })[vk] || [];
+}
 
 export async function startMwgPlayer(canvas, project) {
   await loadPluginFiles(project);
@@ -306,6 +337,11 @@ export async function startMwgPlayer(canvas, project) {
   const map = mapEntry?.data;
   const tileSize = project.display?.tileSize || 48;
   const isXp = project.source?.engine === 'rpg-maker-xp';
+  const isRgssAssets = /^rpg-maker-(?:xp|vx(?:-?ace)?)$/.test(String(project.source?.engine || ''));
+  const characterAssetUrl = name => `${project.assets.root}/${isRgssAssets ? 'graphics/Characters' : 'img/characters'}/${encodeURIComponent(name)}.png`;
+  // MV/MZ map scroll type: 0 fixed, 1 loops vertically, 2 horizontally, 3 both (the map is drawn and walked as a torus).
+  const loopX = !isXp && (Number(map?.scrollType) & 2) !== 0, loopY = !isXp && (Number(map?.scrollType) & 1) !== 0;
+  const wrapCell = (x, y) => [loopX ? ((x % map.width) + map.width) % map.width : x, loopY ? ((y % map.height) + map.height) % map.height : y];
   const is2k3 = project.source?.engine === 'rpg-maker-2003';
   const xpFormat = project.tilesetFormat;
   const xpStaticBase = isXp ? Number(xpFormat?.staticTileBase) : 0;
@@ -360,6 +396,7 @@ export async function startMwgPlayer(canvas, project) {
   const sheets = await Promise.all(renderSheetEntries.map(entry => entry.slot < 4 && !(mvA4Native && entry.slot === 3)
     ? buildAutotileSheet(entry.url, entry.slot, mwg, tilesetFlags)
     : Promise.resolve(mwg.SpriteSheet.grid(entry.url, tileSize))));
+  let chipsetAtlasCanvas = null;
   // RPG Maker 2003: compose the chipset atlas (chipset image, then one
   // frame per autotile id spliced from its four connection quarters;
   // chipset.js has the shared layout) and use it as the slot-5 sheet.
@@ -368,7 +405,9 @@ export async function startMwgPlayer(canvas, project) {
     const slot = renderSheetEntries.findIndex(entry => entry.slot === 5);
     if (slot >= 0) {
       try {
-        const source = mwg.Texture2D.from(renderSheetEntries[slot].url)?.source;
+        // The texture's source wraps the decoded image; drawImage needs the image (or bitmap) itself.
+        const textureSource = mwg.Texture2D.from(renderSheetEntries[slot].url)?.source;
+        const source = textureSource?.resource ?? textureSource;
         const canvas = document.createElement('canvas');
         const autotiles = chipsetAutotileIds();
         canvas.width = 480; canvas.height = Math.ceil((CHIPSET_ATLAS_BASE + autotiles.length) / CHIPSET_COLS) * 16;
@@ -387,6 +426,7 @@ export async function startMwgPlayer(canvas, project) {
           }
         });
         sheets[slot] = mwg.SpriteSheet.fromTexture(mwg.Texture2D.from(canvas), tileSize);
+        chipsetAtlasCanvas = canvas;
       } catch (error) { console.warn('MWGP 2003 chipset atlas failed; drawing the raw chipset', error); }
     }
   }
@@ -402,31 +442,28 @@ export async function startMwgPlayer(canvas, project) {
   for (const entry of xpAutotileEntries.filter((_, index) => xpAutotileResults[index]?.status !== 'fulfilled')) console.warn(`MWGP XP autotile '${entry.url}' is missing; keeping the compatibility path for this map`);
   // XP's autotile layout is uniform per source image and maps directly to MWG; MV A4 rides `mode: 'mixed'` (above).
   const nativeAutotilesReady = hasNativeAutotiles && isXp && xpAutotileEntries.length > 0 && xpAutotileSheets.length === xpAutotileEntries.length;
-  const playerUrl = project.assets?.characters && project.playerSprite?.name ? `${project.assets.root}/img/characters/${encodeURIComponent(project.playerSprite.name)}.png` : null;
-  const eventNames = [...new Set([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => [page.image?.name, ...collectRouteImageNames(page.commands)])), ...Object.values(project.commonEvents || {}).flatMap(commands => collectRouteImageNames(commands)), ...followerCharacterNames(project)].filter(Boolean))];
-  const eventUrls = project.assets?.characters ? eventNames.map(name => `${project.assets.root}/img/characters/${encodeURIComponent(name)}.png`) : [];
-  const portraitNames = [...new Set((mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectPortraitNames(page.commands))))];
+  const commonCommandLists = Object.values(project.commonEvents || {});
+  const eventNames = [...new Set([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => [page.image?.name, ...collectRouteImageNames(page.commands), ...collectVehicleImageNames(page.commands), ...collectActorImageNames(page.commands)])), ...commonCommandLists.flatMap(commands => [...collectRouteImageNames(commands), ...collectVehicleImageNames(commands), ...collectActorImageNames(commands)]), ...followerCharacterNames(project)].filter(Boolean))];
+  const playerUrl = project.assets?.characters && project.playerSprite?.name ? characterAssetUrl(project.playerSprite.name) : null;
+  const eventUrls = project.assets?.characters ? eventNames.map(characterAssetUrl) : [];
+  const portraitNames = [...new Set([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectPortraitNames(page.commands))), ...commonCommandLists.flatMap(collectPortraitNames)])];
   const portraitUrls = project.assets?.faces ? portraitNames.map(name => `${project.assets.root}/img/faces/${encodeURIComponent(name)}.png`) : [];
-  const pictureNames = [...new Set((mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectPictureNames(page.commands))))];
+  const pictureNames = [...new Set([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectPictureNames(page.commands))), ...commonCommandLists.flatMap(collectPictureNames)])];
   const pictureUrls = project.assets?.pictures ? pictureNames.map(name => `${project.assets.root}/img/pictures/${encodeURIComponent(name)}.png`) : [];
-  const soundNames = [...new Set((mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectSoundNames(page.commands))))];
-  const musicNames = [...new Map((mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectMusicNames(page.commands))).map(entry => [`${entry.dir}/${entry.name}`, entry])).values()];
+  const soundNames = [...new Set([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectSoundNames(page.commands))), ...commonCommandLists.flatMap(collectSoundNames)])];
+  const musicNames = [...new Map([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectMusicNames(page.commands))), ...commonCommandLists.flatMap(collectMusicNames)].map(entry => [`${entry.dir}/${entry.name}`, entry])).values()];
   const mapSettings = map.settings || {};
   const initialPanoramaUrl = isXp && assetRoot && mapSettings.panoramaName ? `${assetRoot}/graphics/Panoramas/${encodeURIComponent(mapSettings.panoramaName)}.png` : null;
   const initialFogUrl = isXp && assetRoot && mapSettings.fogName ? `${assetRoot}/graphics/Fogs/${encodeURIComponent(mapSettings.fogName)}.png` : null;
-  // Foreground.js over-map mist (MV/MZ map notes, converter: data.settings).
-  const foregroundUrlFor = settings => project.assets?.parallaxes && assetRoot && settings?.name ? `${assetRoot}/img/parallaxes/${encodeURIComponent(settings.name)}.png` : null;
-  const initialForegroundUrl = foregroundUrlFor(mapSettings.foreground);
-  const initialForegroundBUrl = foregroundUrlFor(mapSettings.foregroundB);
   // MV/MZ map parallax (properties: image, loop, scroll speed); '!' in front of the name means it scrolls with the map.
   const parallaxUrlFor = name => project.assets?.parallaxes && assetRoot && name ? `${assetRoot}/img/parallaxes/${encodeURIComponent(name)}.png` : null;
   const windowSkinUrl = project.assets?.windowSkin && assetRoot ? `${assetRoot}/img/system/Window.png` : null;
   const initialParallaxUrl = !isXp && map.parallaxShow !== false ? parallaxUrlFor(map.parallaxName) : null;
   const balloonUrl = project.assets?.system ? `${project.assets.root}/img/system/Balloon.png` : null;
-  const animationSheetNames = [...new Set((mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectAnimationSheetNames(page.commands, project.database?.animations))))];
+  const animationSheetNames = [...new Set([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectAnimationSheetNames(page.commands, project.database?.animations))), ...commonCommandLists.flatMap(commands => collectAnimationSheetNames(commands, project.database?.animations))])];
   const animationUrls = project.assets?.animations ? animationSheetNames.map(name => `${project.assets.root}/img/animations/${encodeURIComponent(name)}.png`) : [];
-  const meNames = [...new Set((mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectMeNames(page.commands))))];
-  const optionalUrls = [...new Set([...(playerUrl ? [playerUrl] : []), ...eventUrls, ...portraitUrls, ...pictureUrls, ...(balloonUrl ? [balloonUrl] : []), ...animationUrls, ...(initialPanoramaUrl ? [initialPanoramaUrl] : []), ...(initialFogUrl ? [initialFogUrl] : []), ...(initialForegroundUrl ? [initialForegroundUrl] : []), ...(initialForegroundBUrl ? [initialForegroundBUrl] : []), ...(initialParallaxUrl ? [initialParallaxUrl] : []), ...(windowSkinUrl ? [windowSkinUrl] : [])])];
+  const meNames = [...new Set([...(mapEntry?.mwgEvents || []).flatMap(event => event.pages.flatMap(page => collectMeNames(page.commands))), ...commonCommandLists.flatMap(collectMeNames)])];
+  const optionalUrls = [...new Set([...(playerUrl ? [playerUrl] : []), ...eventUrls, ...portraitUrls, ...pictureUrls, ...(balloonUrl ? [balloonUrl] : []), ...animationUrls, ...(initialPanoramaUrl ? [initialPanoramaUrl] : []), ...(initialFogUrl ? [initialFogUrl] : []), ...(initialParallaxUrl ? [initialParallaxUrl] : []), ...(windowSkinUrl ? [windowSkinUrl] : [])])];
   // A project can reference an optional/plugin-generated image that is absent
   // from the distributed archive. Load each asset independently so one stale
   // reference does not discard the complete Pixi renderer.
@@ -440,8 +477,10 @@ export async function startMwgPlayer(canvas, project) {
   const playerGeom = characterGeometry(project.playerSprite?.name, project.characterFrames?.[project.playerSprite?.name]);
   const playerSheet = playerUrl && loadedUrls.has(playerUrl) ? mwg.SpriteSheet.grid(playerUrl, playerGeom.fw, playerGeom.fh) : null;
   const eventGeoms = new Map(project.assets?.characters ? eventNames.map(name => [name, characterGeometry(name, project.characterFrames?.[name])]) : []);
-  const eventSheets = new Map(project.assets?.characters ? eventNames.filter((_, index) => loadedUrls.has(eventUrls[index])).map(name => [name, mwg.SpriteSheet.grid(`${project.assets.root}/img/characters/${encodeURIComponent(name)}.png`, eventGeoms.get(name).fw, eventGeoms.get(name).fh)]) : []);
-  const portraitSheets = new Map(project.assets?.faces ? portraitNames.filter((_, index) => loadedUrls.has(portraitUrls[index])).map(name => [name, mwg.SpriteSheet.grid(`${project.assets.root}/img/faces/${encodeURIComponent(name)}.png`, 144)]) : []);
+  const eventSheets = new Map(project.assets?.characters ? eventNames.filter((_, index) => loadedUrls.has(eventUrls[index])).map(name => [name, mwg.SpriteSheet.grid(characterAssetUrl(name), eventGeoms.get(name).fw, eventGeoms.get(name).fh)]) : []);
+  // MV/MZ faces are 144 px cells (4x2); RPG Maker 2000/2003 faces are 48 px cells (4x4).
+  const faceCell = /^rpg-maker-200[03]$/.test(String(project.source?.engine)) ? 48 : 144;
+  const portraitSheets = new Map(project.assets?.faces ? portraitNames.filter((_, index) => loadedUrls.has(portraitUrls[index])).map(name => [name, mwg.SpriteSheet.grid(`${project.assets.root}/img/faces/${encodeURIComponent(name)}.png`, faceCell)]) : []);
   const pictureTextures = new Map(project.assets?.pictures ? pictureNames.filter((_, index) => loadedUrls.has(pictureUrls[index])).map(name => [name, mwg.Resources.texture(`${project.assets.root}/img/pictures/${encodeURIComponent(name)}.png`)]) : []);
   // Balloon.png is an 8-column strip per balloon row (48px cells, 15 rows);
   // animation sheets are 192px cells. Both verified against project data.
@@ -520,7 +559,8 @@ export async function startMwgPlayer(canvas, project) {
         this.camera.setViewport(game.width, game.height);
         // Match RPG Maker's edge-clamped display position: a player near the
         // map edge must not reveal empty space outside the map rectangle.
-        this.camera.setBounds({ minX: 0, minY: 0, maxX: map.width * tileSize, maxY: map.height * tileSize });
+        // A looping axis has no edge to clamp against.
+        this.camera.setBounds({ minX: loopX ? -1e9 : 0, minY: loopY ? -1e9 : 0, maxX: loopX ? 1e9 : map.width * tileSize, maxY: loopY ? 1e9 : map.height * tileSize });
         this.stage.addChild(this.camera.world);
       }
       const world = this.camera?.world || this.stage;
@@ -530,44 +570,54 @@ export async function startMwgPlayer(canvas, project) {
       // depth as actors move.
       this.world = world;
       world.sortableChildren = true;
-      layers.forEach((data, index) => {
-        this.tileMap.addLayer(`rpgm-${index}`, data);
-        if (isXp && xpAutotileSheets.length) this.tileMap.addAutotileLayer(`rpgm-xp-${index}`, xpAutotileLayers[index], xpAutotileSheets.map(entry => ({ sheet: entry.sheet, format: 'rpgm-xp', index: entry.index })));
-        if (mvA4Native) this.tileMap.addAutotileLayer(`rpgm-a4-${index}`, mvA4Layers[index], { sheet: mvA4Sheet, slot: 3, mode: 'mixed' });
-        if (index === 1 && hasShadow) this.tileMap.addShadowLayer('rpgm-shadow', shadowBits.map(bits => bits & 0x0f));
-        if (index === 1 && hasTableEdge) this.tileMap.addAutotileLayer('rpgm-table-edge', tableEdgeCells, { sheet: mvA2Raw, slot: 1, tableEdge: true });
+      const fillBase = tileMap => layers.forEach((data, index) => {
+        tileMap.addLayer(`rpgm-${index}`, data);
+        if (isXp && xpAutotileSheets.length) tileMap.addAutotileLayer(`rpgm-xp-${index}`, xpAutotileLayers[index], xpAutotileSheets.map(entry => ({ sheet: entry.sheet, format: 'rpgm-xp', index: entry.index })));
+        if (mvA4Native) tileMap.addAutotileLayer(`rpgm-a4-${index}`, mvA4Layers[index], { sheet: mvA4Sheet, slot: 3, mode: 'mixed' });
+        if (index === 1 && hasShadow) tileMap.addShadowLayer('rpgm-shadow', shadowBits.map(bits => bits & 0x0f));
+        if (index === 1 && hasTableEdge) tileMap.addAutotileLayer('rpgm-table-edge', tableEdgeCells, { sheet: mvA2Raw, slot: 1, tableEdge: true });
       });
+      fillBase(this.tileMap);
       world.addChild(this.tileMap);
       this.tileMap.zIndex = 0;
       this.aboveMap = new mwg.TileMap({ width: map.width, height: map.height, sheet: sheets, tileWidth: tileSize, tileHeight: tileSize });
+      const fillAbove = aboveMap => {
       aboveLayers.forEach((data, index) => {
-        this.aboveMap.addLayer(`rpgm-above-${index}`, data);
-        if (isXp && xpAutotileSheets.length) this.aboveMap.addAutotileLayer(`rpgm-xp-above-${index}`, xpAboveAutotileLayers[index], xpAutotileSheets.map(entry => ({ sheet: entry.sheet, format: 'rpgm-xp', index: entry.index })));
+        aboveMap.addLayer(`rpgm-above-${index}`, data);
+        if (isXp && xpAutotileSheets.length) aboveMap.addAutotileLayer(`rpgm-xp-above-${index}`, xpAboveAutotileLayers[index], xpAutotileSheets.map(entry => ({ sheet: entry.sheet, format: 'rpgm-xp', index: entry.index })));
       });
-      if (mvA4AboveLayer) this.aboveMap.addAutotileLayer('rpgm-a4-above', mvA4AboveLayer, { sheet: mvA4Sheet, slot: 3, mode: 'mixed' });
+      if (mvA4AboveLayer) aboveMap.addAutotileLayer('rpgm-a4-above', mvA4AboveLayer, { sheet: mvA4Sheet, slot: 3, mode: 'mixed' });
+      };
+      fillAbove(this.aboveMap);
       this.aboveMap.zIndex = 1000000000;
+      // A looping map is drawn again one map away on each looping axis, so the seam shows the other edge.
+      this.loopCopies = [];
+      if (loopX || loopY) {
+        for (const oy of loopY ? [-1, 0, 1] : [0]) for (const ox of loopX ? [-1, 0, 1] : [0]) {
+          if (!ox && !oy) continue;
+          const base = new mwg.TileMap({ width: map.width, height: map.height, sheet: sheets, tileWidth: tileSize, tileHeight: tileSize });
+          fillBase(base); base.zIndex = 0; base.x = ox * map.width * tileSize; base.y = oy * map.height * tileSize; world.addChild(base);
+          const above = new mwg.TileMap({ width: map.width, height: map.height, sheet: sheets, tileWidth: tileSize, tileHeight: tileSize });
+          fillAbove(above); above.zIndex = 1000000000; above.x = base.x; above.y = base.y; world.addChild(above);
+          this.loopCopies.push(base, above);
+        }
+      }
       this.fog = initialFogUrl && loadedUrls.has(initialFogUrl) && mwg.TiledSprite ? new mwg.TiledSprite({ texture: mwg.Resources.texture(initialFogUrl), width: game.width, height: game.height }) : null;
       if (this.fog) { this.fog.alpha = Math.max(0, Math.min(1, Number(mapSettings.fogOpacity ?? 0) / 255)); this.stage.addChild(this.fog); }
-      // Foreground.js mist sits above the whole world (characters included)
-      // like the engine's _baseSprite layer; updateForeground picks A/B by
-      // switch and scrolls the origin with the map. A referenced file that did
-      // not decode warns once here instead of failing the scene silently.
-      const makeForeground = (settings, url) => settings && url && loadedUrls.has(url) && mwg.TiledSprite ? new mwg.TiledSprite({ texture: mwg.Resources.texture(url), width: game.width, height: game.height }) : null;
-      this.foregroundA = makeForeground(mapSettings.foreground, initialForegroundUrl);
-      this.foregroundB = makeForeground(mapSettings.foregroundB, initialForegroundBUrl);
-      if (this.foregroundA) this.stage.addChild(this.foregroundA);
-      if (this.foregroundB) this.stage.addChild(this.foregroundB);
-      this.foregroundDrift = { ax: 0, ay: 0, bx: 0, by: 0 };
-      if ((mapSettings.foreground || mapSettings.foregroundB) && !this.foregroundA && !this.foregroundB) console.warn(`MWGP foreground ${mapSettings.foreground?.name || mapSettings.foregroundB?.name} on map ${mapEntry.id} did not load; reconvert with foreground art decoded`);
+      // Foreground layers from a third-party plugin's map note tags are deliberately not read
+      // here: a plugin's note semantics are the plugin's, not the engine's (docs/removed-shims.md).
       // Placed directly above the map, below every sprite/window layer added further down,
       // so a fade or flash washes the world without obscuring dialogue text on top of it.
-      this.screenEffects = mwg.ScreenEffects ? new mwg.ScreenEffects({ width: game.width, height: game.height }) : null;
+      this.screenEffects = mwg.ScreenEffects ? new mwg.ScreenEffects({ width: game.width, height: game.height, toneTarget: this.world }) : null;
       if (this.screenEffects) this.stage.addChild(this.screenEffects);
       mwg.Input.attach();
       // Click (or tap) a cell to walk there, as MV's touch movement does.
       this.clearPointer();
       this.onPointerDown = event => this.pointerDown(event);
       canvas?.addEventListener('pointerdown', this.onPointerDown);
+      // Maniac Get Mouse Position reads the last pointer position over the game canvas, in game pixels.
+      this.onPointerMove = event => { const rect = canvas.getBoundingClientRect(); this.pointerPosition = { x: Math.round((event.clientX - rect.left) * (game.width / rect.width)), y: Math.round((event.clientY - rect.top) * (game.height / rect.height)) }; };
+      canvas?.addEventListener('pointermove', this.onPointerMove);
       this.encounterBusy = false;
       this.rearmEncounter();
       bindPlayerInput(mwg);
@@ -634,6 +684,12 @@ export async function startMwgPlayer(canvas, project) {
       // (6px, or 0 for `!` object characters).
       this.saveKey = event => { if (event.key === 'F5') { event.preventDefault(); this.saveGame(); } if (event.key === 'F9') { event.preventDefault(); this.loadGame(); } if ((event.key === 'Escape' || event.key === 'x' || event.key === 'X') && this.menuAllowed() && !event.ctrlKey && !event.altKey && !event.metaKey) { event.preventDefault(); this.openMenu(); } if (event.key === 'm' && !event.ctrlKey && !event.altKey && !event.metaKey && !this.dialogue && this.audio) { this.flashTitle(this.audio.toggleMute() ? '🔇 Muted (M)' : '🔊 Sound on (M)'); } };
       window.addEventListener('keydown', this.saveKey);
+      // Raw key state for Maniac Key Input Proc Ex (KeyboardEvent.code of every key currently down).
+      this.rawKeys = new Set();
+      this.onRawKeyDown = event => this.rawKeys.add(event.code);
+      this.onRawKeyUp = event => this.rawKeys.delete(event.code);
+      this.onRawBlur = () => this.rawKeys.clear();
+      window.addEventListener('keydown', this.onRawKeyDown); window.addEventListener('keyup', this.onRawKeyUp); window.addEventListener('blur', this.onRawBlur);
       this.dialogue = null;
       // MessageBox is updated before the scene. When the final confirm closes
       // a box, the same justPressed input would otherwise fall through to the
@@ -660,11 +716,14 @@ export async function startMwgPlayer(canvas, project) {
       this.player.width = this.playerSize.w; this.player.height = this.playerSize.h; this.player.tint = 0xffffff;
       this.player.zIndex = characterDepth(position.y, 1);
       world.addChild(this.player);
-      this.buildFollowers(world);
+      if (this.playerRouteImage) this.setRouteImage({ target: 'player', image: this.playerRouteImage });
       world.addChild(this.aboveMap);
       if (isXp && globalThis.__mwgpPlayerCharacter) Promise.resolve().then(() => this.setPlayerCharacter(globalThis.__mwgpPlayerCharacter));
-      this.pictureLayer = new mwg.Container2D();
-      this.stage.addChild(this.pictureLayer);
+      // Pictures ride on mwg's PictureLayer: one named stack per scene (the name is the RPG Maker
+      // picture id), which owns the container and the draw order. Each Picture carries the real
+      // RGSS/MV tone and can register the XP `subtract` blend mode.
+      this.pictures = new mwg.PictureLayer();
+      this.stage.addChild(this.pictures.container);
       // Weather particles sit on the screen, above the map and pictures and below the windows.
       this.weatherSprites = new mwg.Container2D();
       this.stage.addChild(this.weatherSprites);
@@ -680,7 +739,6 @@ export async function startMwgPlayer(canvas, project) {
       this.showMapName(arrival);
       if (arrival === 'transfer') setTimeout(() => { if (this.mover && !this.disposed) this.autosave(); }, 500);   // Scene_Map.onTransferEnd
       this.windows.setViewport(game.width, game.height);
-      this.pictureSprites = new Map();
       this.pictureTweens = new Map();
       this.overlayLayer = new mwg.Container2D();
       this.overlayLayer.zIndex = 1000000001;
@@ -688,6 +746,7 @@ export async function startMwgPlayer(canvas, project) {
       this.overlayAnims = [];
       this.mover = new mwg.Rpg.GridMover(this.player, position.x, position.y, { tileWidth: tileSize, tileHeight: tileSize, speed: PLAYER_MOVE_SPEED, walkAnimation: direction => `walk-${direction}`, idleAnimation: direction => `idle-${direction}` });
       this.pendingStep = null;
+      this.refreshPartyVisuals({ refreshLeader: !this.playerRouteImage });
       this.refreshEventSprites();
       this.refreshVehicleSprites();
       this.updateCamera();
@@ -706,7 +765,7 @@ export async function startMwgPlayer(canvas, project) {
       for (const event of mapEntry?.mwgEvents || []) {
         const old = previous.get(String(event.id));
         if (this.erasedEvents?.has(event.id)) {
-          if (old) { old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
+          if (old) { for (const copy of old.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
           continue;
         }
         const page = mwg.Rpg.activePage(event, this.gameState);
@@ -714,7 +773,7 @@ export async function startMwgPlayer(canvas, project) {
         const geom = image && eventGeoms.get(image.name);
         const sheet = image && eventSheets.get(image.name);
         if (!image || !geom) {
-          if (old) { old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
+          if (old) { for (const copy of old.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
           continue;
         }
         const direction = event.facing ? ({ down: 2, left: 4, right: 6, up: 8 }[event.facing] || image.direction) : image.direction;
@@ -723,7 +782,7 @@ export async function startMwgPlayer(canvas, project) {
           next.push(old);
           continue;
         }
-        if (old) { old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
+        if (old) { for (const copy of old.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
         // A referenced sheet can be absent from the project archive (stale
         // authoring reference). Keep a loud, visible stand-in so the event
         // stays findable and interactable — triggers are position-based —
@@ -736,7 +795,7 @@ export async function startMwgPlayer(canvas, project) {
           sprite.tint = 0xff4fd8;
         }
         const size = characterPixelSize(geom, tileSize);
-        sprite.width = size.w; sprite.height = size.h; sprite.alpha = this.eventAlpha.get(String(event.id)) ?? 1; sprite.zIndex = characterDepth(event.y);
+        sprite.width = size.w; sprite.height = size.h; sprite.alpha = this.eventAlpha.get(String(event.id)) ?? 1; sprite.zIndex = characterDepth(event.y) + this.eventLayerOffset(event);
         this.world.addChild(sprite);
         next.push({ event, sprite, visualKey: key, ...size });
       }
@@ -799,16 +858,21 @@ export async function startMwgPlayer(canvas, project) {
       return true;
     }
     refreshVehicleSprites() {
-      for (const entry of this.vehicleSprites || []) { entry.sprite.removeFromParent?.(); entry.sprite.destroy?.(); }
+      for (const entry of this.vehicleSprites || []) { for (const copy of entry.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } entry.sprite.removeFromParent?.(); entry.sprite.destroy?.(); }
       this.vehicleSprites = [];
       const colors = { boat: 0x4aa3df, ship: 0xd99b43, airship: 0xc45bd6 };
-      for (const name of ['boat', 'ship', 'airship']) {
+      for (const [vehicleIndex, name] of ['boat', 'ship', 'airship'].entries()) {
         const vehicle = this.rpgExtra?.vehicles?.[name];
         if (!vehicle || Number(vehicle.mapId) !== Number(mapEntry.id) || !Number.isFinite(Number(vehicle.x)) || !Number.isFinite(Number(vehicle.y))) continue;
-        const sprite = new mwg.TintedSprite({ texture: mwg.Resources.texture(fallbackSheetUrl) });
-        sprite.width = tileSize; sprite.height = tileSize; sprite.tint = colors[name]; sprite.alpha = 0.9;
+        const image = this.rpgExtra.system?.[`vehicleImage:${vehicleIndex}`];
+        const geom = image?.name ? eventGeoms.get(image.name) : null;
+        const sheet = image?.name ? eventSheets.get(image.name) : null;
+        const texture = geom && sheet ? sheet.get(safeCharacterCell(sheet, characterCellIndex(geom, image.index, 2, 1), image.name)) : mwg.Resources.texture(fallbackSheetUrl);
+        const size = geom ? characterPixelSize(geom, tileSize) : { w: tileSize, h: tileSize, shift: 0 };
+        const sprite = new mwg.TintedSprite({ texture });
+        sprite.width = size.w; sprite.height = size.h; sprite.tint = geom && sheet ? 0xffffff : colors[name]; sprite.alpha = 0.9;
         this.world.addChild(sprite);
-        this.vehicleSprites.push({ name, vehicle, sprite });
+        this.vehicleSprites.push({ name, vehicle, sprite, size });
       }
       this.updateCamera();
     }
@@ -837,6 +901,7 @@ export async function startMwgPlayer(canvas, project) {
       }
       this.eventAlpha = new Map((current.alpha || []).map(entry => [String(entry[0]), Number(entry[1])]).filter(entry => Number.isFinite(entry[1])));
       this.routeThrough = new Map(Object.entries(state?.routeThrough || {}).map(([target, value]) => [target, value === true]));
+      this.playerRouteImage = state?.playerRouteImage && typeof state.playerRouteImage === 'object' ? state.playerRouteImage : null;
     }
     captureRuntimeState() {
       const events = (mapEntry.mwgEvents || []).map(event => ({
@@ -854,12 +919,15 @@ export async function startMwgPlayer(canvas, project) {
         audio: this.audio?.snapshot(),
         ...extra,
         mapRuntime: this.captureRuntimeState(),
-        routeThrough: Object.fromEntries(this.routeThrough)
+        routeThrough: Object.fromEntries(this.routeThrough),
+        ...(this.playerRouteImage ? { playerRouteImage: this.playerRouteImage } : {})
       };
     }
     update(dt) {
+      this.rpgExtra.frameCount = Number(this.rpgExtra.frameCount || 0) + 1;
       this.windows.update(dt);
       this.tickTimer(dt);
+      this.updateScreenZoom(dt);
       this.screenEffects?.update(dt);
       this.weatherLayer?.update(dt);
       this.updateMapName(dt);
@@ -870,15 +938,17 @@ export async function startMwgPlayer(canvas, project) {
       // The fallback (no character sheet) is a static TintedSprite with nothing to animate.
       this.player?.update?.(dt);
       this.updatePictures(dt);
-      this.updateForeground(dt);
       this.updateParallax(dt);
+      this.updateFogTone(dt);
       this.updateOverlayAnims(dt);
       this.updateBattleFx(dt);
       this.updateBattlePoses(dt);
       this.updateCameraPan(dt);
+      this.updateVehicleAltitude(dt);
       this.updateRoutes(dt);
       this.updateSelfMovement(dt);
       this.updateEventAnimation(dt);
+      this.updateSpriteFlashes(dt);
       this.updatePreload(dt);
       if (nativeAutotilesReady) {
         this.autotileElapsed += dt;
@@ -917,7 +987,7 @@ export async function startMwgPlayer(canvas, project) {
       this.cooldown -= dt;
       this.renderPosition = { x: this.player.x / tileSize, y: this.player.y / tileSize };
       this.updateCamera();
-      if (this.pendingStep && !this.mover.isMoving) { const [x, y] = this.pendingStep; position.x = x; position.y = y; this.pendingStep = null; this.rpgExtra.steps = (this.rpgExtra.steps || 0) + 1; this.syncActiveVehicle(); this.applyFloorDamage(x, y); this.faceUpOnLadder(x, y); if (!this.runEventAt(x, y, 'touch')) this.countEncounterStep(x, y); }
+      if (this.pendingStep && !this.mover.isMoving) { const [x, y] = wrapCell(...this.pendingStep); if (x !== this.mover.x || y !== this.mover.y) { this.mover.x = x; this.mover.y = y; } position.x = x; position.y = y; this.pendingStep = null; this.rpgExtra.steps = (this.rpgExtra.steps || 0) + 1; this.syncActiveVehicle(); this.applyFloorDamage(x, y); this.faceUpOnLadder(x, y); if (!this.runEventAt(x, y, 'touch')) this.countEncounterStep(x, y); }
       if (!this.mover.isMoving) this.maybeStartEncounter();
       if (this.mover.isMoving) return;
       if (this.cooldown <= 0 && !this.gathering) {
@@ -947,7 +1017,7 @@ export async function startMwgPlayer(canvas, project) {
       globalThis.__mwgpPlayerCharacter = name;   // the next map's scene starts with it
       if (!isXp || !name || !this.player) return;
       const written = this.rgss?.imageCanvas?.(`Graphics/Characters/${name}`);
-      const url = written || !project.assets?.characters ? null : `${project.assets.root}/img/characters/${encodeURIComponent(name)}.png`;
+      const url = written || !project.assets?.characters ? null : characterAssetUrl(name);
       const apply = (texture, width, height) => {
         const fw = Math.floor(width / 4), fh = Math.floor(height / 4);
         if (!(fw > 0 && fh > 0) || !this.player?.parent) return;
@@ -969,14 +1039,24 @@ export async function startMwgPlayer(canvas, project) {
       if (written) apply(mwg.Texture2D.from(written), written.width, written.height);
       else if (url) loadResource(url).then(() => { const texture = mwg.Resources.texture(url); apply(texture, texture.width, texture.height); }, error => console.warn(`MWGP player graphic "${name}" could not be loaded`, error));
     }
+    // Game_Vehicle.updateAirshipAltitude: the airship rises while it is being driven (up to one tile)
+    // and lowers back down when parked; the lift is applied to its sprite in updateCamera.
+    updateVehicleAltitude(dt) {
+      const target = this.activeVehicle === 'airship' ? 48 : 0;
+      const step = 120 * dt;   // engine: 2 per frame at 60 fps
+      this.airshipAltitude ??= 0;
+      if (this.airshipAltitude < target) this.airshipAltitude = Math.min(target, this.airshipAltitude + step);
+      else if (this.airshipAltitude > target) this.airshipAltitude = Math.max(target, this.airshipAltitude - step);
+    }
     updateCamera() {
       // Screen shake has no mwg primitive, so it is a plain jitter on the
       // camera offset for the effect's duration: MV's power is honored, its
       // speed only roughly (one new offset per frame), not a shared implementation.
       let shakeX = 0, shakeY = 0;
       if (this.shake && Date.now() < this.shake.until) {
-        shakeX = (Math.random() * 2 - 1) * this.shake.power;
-        shakeY = (Math.random() * 2 - 1) * this.shake.power;
+        const shakeFreq = (this.shake.speed || 5) * 4;
+        shakeX = Math.sin((Date.now() / 1000) * shakeFreq * Math.PI) * this.shake.power;
+        shakeY = (Math.random() * 2 - 1) * this.shake.power * 0.5;
       } else this.shake = null;
       // Pictures are screen-fixed in MV and ignore the pan; the world layers
       // (tiles, player, events) all move together under it.
@@ -988,7 +1068,8 @@ export async function startMwgPlayer(canvas, project) {
       if (this.camera) {
         this.tileMap.x = 0;
         this.tileMap.y = 0;
-        this.camera.snapTo((x + 0.5) * scale - panX, (y + 0.5) * scale - panY);
+        // A locked camera (Pan Screen > Lock) stays on the point it was frozen at instead of following the hero.
+        this.camera.snapTo((this.cameraLock ? this.cameraLock.x : (x + 0.5) * scale) - panX + (this.zoomShift?.x || 0), (this.cameraLock ? this.cameraLock.y : (y + 0.5) * scale) - panY + (this.zoomShift?.y || 0));
       } else {
         this.tileMap.x = game.width / 2 - x * scale - scale / 2 + panX;
         this.tileMap.y = game.height / 2 - y * scale - scale / 2 + panY;
@@ -996,14 +1077,97 @@ export async function startMwgPlayer(canvas, project) {
       // this.renderPosition reads the mover's map-space sprite pos (tile
       // top-left units), so fractional movement positions anchor correctly here.
       this.player.x = x * scale + (scale - this.playerSize.w) / 2 + this.tileMap.x; this.player.y = y * scale + scale - this.playerSize.h - this.playerSize.shift + this.tileMap.y; this.player.zIndex = characterDepth(y, 1);
-      for (const item of this.eventSprites || []) { item.sprite.x = item.event.x * scale + (scale - item.w) / 2 + this.tileMap.x; item.sprite.y = item.event.y * scale + scale - item.h - item.shift + this.tileMap.y; item.sprite.zIndex = characterDepth(item.event.y); }
+      // MV/MZ map looping: each sprite is drawn at the wrapped copy nearest the player, so an event,
+      // follower or vehicle at the far edge shows where the camera is looking.
+      const wrapPoint = (sx, sy) => {
+        let wx = sx, wy = sy;
+        if (loopX) { if (wx - x > map.width / 2) wx -= map.width; else if (x - wx > map.width / 2) wx += map.width; }
+        if (loopY) { if (wy - y > map.height / 2) wy -= map.height; else if (y - wy > map.height / 2) wy += map.height; }
+        return [wx, wy];
+      };
+      const updateWrapCopies = (item, width, height, zIndex) => {
+        const offsets = [];
+        for (const ox of (loopX ? [-map.width * scale, 0, map.width * scale] : [0]))
+          for (const oy of (loopY ? [-map.height * scale, 0, map.height * scale] : [0]))
+            if (ox || oy) offsets.push([ox, oy]);
+        item.wrapCopies ||= [];
+        while (item.wrapCopies.length < offsets.length) {
+          const copy = new mwg.TintedSprite({ texture: item.sprite.texture });
+          copy.width = width; copy.height = height;
+          this.world.addChild(copy);
+          item.wrapCopies.push(copy);
+        }
+        item.wrapCopies.forEach((copy, index) => {
+          const offset = offsets[index];
+          if (!offset) { copy.visible = false; return; }
+          copy.texture = item.sprite.texture;
+          copy.tint = item.sprite.tint; copy.alpha = item.sprite.alpha; copy.visible = item.sprite.visible !== false;
+          copy.width = width; copy.height = height;
+          copy.x = item.sprite.x + offset[0]; copy.y = item.sprite.y + offset[1];
+          // characterDepth is 1,000 units per map-space row; vertical loop copies
+          // must sort at the depth of the repeated row, not the source row.
+          copy.zIndex = zIndex + (offset[1] / scale) * 1000;
+          copy.visible = item.sprite.visible !== false && copy.x < game.width && copy.x + width > 0 && copy.y < game.height && copy.y + height > 0;
+        });
+      };
+      for (const item of this.eventSprites || []) { const [ex, ey] = wrapPoint(item.event.x, item.event.y); item.sprite.x = ex * scale + (scale - item.w) / 2 + this.tileMap.x; item.sprite.y = ey * scale + scale - item.h - item.shift + this.tileMap.y; item.sprite.zIndex = characterDepth(ey) + this.eventLayerOffset(item.event); updateWrapCopies(item, item.w, item.h, item.sprite.zIndex); }
       for (const follower of this.followers || []) {
         const fx = follower.renderX ?? follower.mover.x, fy = follower.renderY ?? follower.mover.y;
-        follower.sprite.x = fx * scale + (scale - follower.size.w) / 2 + this.tileMap.x;
-        follower.sprite.y = fy * scale + scale - follower.size.h - follower.size.shift + this.tileMap.y;
-        follower.sprite.zIndex = characterDepth(fy, 0.5 - 0.1 * follower.memberIndex);
+        const [fxw, fyw] = wrapPoint(fx, fy);
+        follower.sprite.x = fxw * scale + (scale - follower.size.w) / 2 + this.tileMap.x;
+        follower.sprite.y = fyw * scale + scale - follower.size.h - follower.size.shift + this.tileMap.y;
+        follower.sprite.zIndex = characterDepth(fyw, 0.5 - 0.1 * follower.memberIndex);
+        updateWrapCopies(follower, follower.size.w, follower.size.h, follower.sprite.zIndex);
       }
-      for (const item of this.vehicleSprites || []) { item.sprite.x = Number(item.vehicle.x) * scale + this.tileMap.x; item.sprite.y = Number(item.vehicle.y) * scale + this.tileMap.y; item.sprite.zIndex = characterDepth(Number(item.vehicle.y)); }
+      const airshipLift = (this.airshipAltitude ?? 0) / 48 * scale;
+      for (const item of this.vehicleSprites || []) { const [vx, vy] = wrapPoint(Number(item.vehicle.x), Number(item.vehicle.y)); item.sprite.x = vx * scale + (scale - item.size.w) / 2 + this.tileMap.x; item.sprite.y = vy * scale + scale - item.size.h - item.size.shift + this.tileMap.y - (item.name === 'airship' ? airshipLift : 0); item.sprite.zIndex = characterDepth(vy); updateWrapCopies(item, item.size.w, item.size.h, item.sprite.zIndex); }
+    }
+    // Game_Screen zoom run by the game's own engine (see rgss.screenZoom): the camera zooms about the screen point the game
+    // named, by keeping the world point under it fixed. Pictures, windows and effects stay screen-fixed, as in the engine.
+    updateScreenZoom(dt) {
+      if (this.camera && this.maniacZoom) { this.stepManiacZoom(dt); return; }
+      if (!this.camera || !this.rgss?.screenZoom) return;
+      const zoom = this.rgss.screenZoom(dt);
+      const scale = zoom ? zoom.scale : 1;
+      const previous = this.zoomApplied ?? { scale: 1, x: 0, y: 0 };
+      if (scale === previous.scale && (!zoom || (zoom.x === previous.x && zoom.y === previous.y))) return;
+      this.zoomApplied = zoom || { scale: 1, x: 0, y: 0 };
+      this.camera.zoom = scale;
+      this.zoomShift = zoom ? { x: (zoom.x - game.width / 2) * (1 - 1 / scale), y: (zoom.y - game.height / 2) * (1 - 1 / scale) } : { x: 0, y: 0 };
+      this.updateCamera();
+    }
+    // Maniac Zoom (3032), after EasyRPG's pull request 3499: the world zooms to `rate` % over `duration` frames, the screen point
+    // (x, y) of the command ending up at the centre; each frame closes 1/(frames left + 1) of the remaining gap, so it lands exactly on
+    // the target. Layers 1 to 6 and 10 or more zoom the map (tiles, events, the hero); pictures, animations and windows (7 to 9) cannot be
+    // zoomed apart from it here and are left alone. Rate under 0 means 100; layer 0 or below switches the zoom off (rate 100).
+    maniacZoomCommand(state, spec) {
+      const read = operand => Math.trunc(Number(operand.variable !== undefined ? state.game.variable(operand.variable) : operand.value) || 0);
+      let [rate, layer] = [read(spec.rate), read(spec.layer)];
+      const [x, y, duration] = [read(spec.x), read(spec.y), read(spec.duration)];
+      if (rate < 0) rate = 100;
+      if (layer <= 0) { layer = 0; rate = 100; }
+      if (layer >= 7 && layer <= 9) { console.warn(`MWGP Maniac Zoom: layer ${layer} (pictures, animations or windows) is not zoomed by this player; skipping`); return Promise.resolve(); }
+      const previous = this.maniacZoom;
+      const sx = game.width / 320, sy = game.height / 240;   // the command's coordinates are those of RPG Maker 2003's 320x240 screen
+      this.maniacZoom = { current: previous ? previous.current : 1, target: rate / 100, x: x * sx, y: y * sy, left: Math.max(0, duration), progress: previous ? previous.progress : 0 };
+      if (duration <= 0) this.stepManiacZoom(1 / 60, true);
+      return spec.wait && duration > 0 ? new Promise(resolve => setTimeout(resolve, duration / 60 * 1000)) : Promise.resolve();
+    }
+    stepManiacZoom(dt, immediate = false) {
+      const zoom = this.maniacZoom;
+      let frames = immediate ? 1 : Math.max(1, Math.round(dt * 60));
+      for (; frames > 0; frames--) {
+        if (zoom.left > 0 || immediate) {
+          const gap = zoom.target - zoom.current;
+          if (immediate) { zoom.current = zoom.target; zoom.left = 0; } else { zoom.left--; zoom.current += gap / (zoom.left + 1); }
+        } else zoom.current = zoom.target;
+      }
+      this.camera.zoom = zoom.current;
+      const span = zoom.target - 1;
+      zoom.progress = Math.abs(span) < 1e-6 ? 1 : Math.max(0, Math.min(1, (zoom.current - 1) / span));
+      this.zoomShift = { x: (zoom.x - game.width / 2) * zoom.progress, y: (zoom.y - game.height / 2) * zoom.progress };
+      this.updateCamera();
+      if (Math.abs(zoom.target - 1) < 1e-6 && Math.abs(zoom.current - 1) < 1e-6 && zoom.left <= 0) { this.maniacZoom = null; this.zoomShift = { x: 0, y: 0 }; }
     }
     updateCameraPan(dt) {
       const tween = this.panTween;
@@ -1012,18 +1176,22 @@ export async function startMwgPlayer(canvas, project) {
       const t = tween.duration > 0 ? Math.min(1, tween.elapsed / tween.duration) : 1;
       this.cameraPan.x = tween.from.x + (tween.to.x - tween.from.x) * t;
       this.cameraPan.y = tween.from.y + (tween.to.y - tween.from.y) * t;
-      if (t >= 1) this.panTween = null;
+      if (t >= 1) { this.panTween = null; tween.resolve?.(); }
     }
     resize(width, height) { this.weatherLayer?.resize(width, height); this.camera?.setViewport(width, height); this.windows.setViewport(width, height); this.screenEffects?.setViewport(width, height); this.updateCamera(); }
     // Game_Followers: the party's second to fourth members walk behind the leader. Each follower takes the cell its
     // predecessor vacated on the same step, so the line follows the leader cell by cell (followerStep, map-rules.js).
     buildFollowers(world) {
-      for (const follower of this.followers || []) { follower.sprite.removeFromParent?.(); follower.sprite.destroy?.(); }
+      const previousPositions = new Map((this.followers || []).map(follower => [Number(follower.actorId), {
+        x: follower.mover.x, y: follower.mover.y,
+      }]));
+      for (const follower of this.followers || []) { for (const copy of follower.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } follower.sprite.removeFromParent?.(); follower.sprite.destroy?.(); }
       this.followers = [];
       const party = this.rpgExtra.party || [];
       for (let memberIndex = 1; memberIndex < Math.min(party.length, this.maxBattleMembers()); memberIndex++) {
-        const record = this.actorRecord(party[memberIndex]);
-        const actor = project.database?.actors?.[Number(party[memberIndex])] || {};
+        const actorId = Number(party[memberIndex]);
+        const record = this.actorRecord(actorId);
+        const actor = project.database?.actors?.[actorId] || {};
         const name = String(record.characterName ?? actor.characterName ?? '');
         const index = Number(record.characterIndex ?? actor.characterIndex ?? 0);
         const geom = eventGeoms.get(name), sheet = eventSheets.get(name);
@@ -1032,9 +1200,10 @@ export async function startMwgPlayer(canvas, project) {
         if (sheet) (isXp ? addXpCharacterAnimations : addCharacterAnimations)(sprite, sheet, index, geom.big);
         const size = geom ? characterPixelSize(geom, tileSize) : { w: tileSize, h: tileSize, shift: 0 };
         sprite.width = size.w; sprite.height = size.h; sprite.tint = 0xffffff;
-        const mover = new mwg.Rpg.GridMover(sprite, position.x, position.y, { tileWidth: tileSize, tileHeight: tileSize, speed: PLAYER_MOVE_SPEED, walkAnimation: direction => `walk-${direction}`, idleAnimation: direction => `idle-${direction}` });
+        const at = previousPositions.get(actorId) || position;
+        const mover = new mwg.Rpg.GridMover(sprite, at.x, at.y, { tileWidth: tileSize, tileHeight: tileSize, speed: PLAYER_MOVE_SPEED, walkAnimation: direction => `walk-${direction}`, idleAnimation: direction => `idle-${direction}` });
         world.addChild(sprite);
-        this.followers.push({ memberIndex, hasGraphic, sprite, mover, size });
+        this.followers.push({ actorId, memberIndex, hasGraphic, sprite, mover, size });
       }
     }
     // Game_Followers.visible: switched by command 216 (the system flag is true when they show).
@@ -1045,7 +1214,7 @@ export async function startMwgPlayer(canvas, project) {
     }
     moveFollowers(trail) {
       this.followers.forEach((follower, index) => {
-        const step = followerStep({ x: follower.mover.x, y: follower.mover.y }, trail[index]);
+        const step = followerStep({ x: follower.mover.x, y: follower.mover.y }, trail[index], { width: map.width, height: map.height, loopX, loopY });
         if (step) follower.mover.moveBy(step.dx, step.dy);
       });
     }
@@ -1054,6 +1223,9 @@ export async function startMwgPlayer(canvas, project) {
       for (const follower of this.followers || []) {
         follower.mover.speed = this.mover.speed;
         follower.mover.update(dt);
+        if (!follower.mover.isMoving) {
+          [follower.mover.x, follower.mover.y] = wrapCell(follower.mover.x, follower.mover.y);
+        }
         // The mover writes each follower's map-space pixel position; updateCamera places it on screen.
         follower.renderX = follower.sprite.x / tileSize; follower.renderY = follower.sprite.y / tileSize;
         follower.sprite.visible = shown && follower.hasGraphic;
@@ -1070,7 +1242,7 @@ export async function startMwgPlayer(canvas, project) {
       this.followers.forEach((follower, index) => {
         if (follower.mover.isMoving) { gathered = false; return; }
         const target = index === 0 ? { x: this.mover.x, y: this.mover.y } : { x: this.followers[index - 1].mover.x, y: this.followers[index - 1].mover.y };
-        const step = followerStep({ x: follower.mover.x, y: follower.mover.y }, target);
+        const step = followerStep({ x: follower.mover.x, y: follower.mover.y }, target, { width: map.width, height: map.height, loopX, loopY });
         if (step) { follower.mover.moveBy(step.dx, step.dy); gathered = false; }
       });
       if (!gathered) return;
@@ -1089,7 +1261,7 @@ export async function startMwgPlayer(canvas, project) {
       // MV checks player-touch events at the attempted front cell even
       // when the event itself has priority 1 and therefore blocks entry.
       // Doors/stairs in XP projects commonly use exactly that shape.
-      if (!moved && this.runEventAt(x, y, 'touch')) { this.cooldown = 0.12; }
+      if (!moved && this.runEventAt(...wrapCell(x, y), 'touch')) { this.cooldown = 0.12; }
       else if (moved) { this.pendingStep = [x, y]; this.cooldown = 0; }
       else { this.mover.turnTo(dx, dy); this.cooldown = 0.12; }
       return moved;
@@ -1111,6 +1283,9 @@ export async function startMwgPlayer(canvas, project) {
     // The route a click follows. A cell blocked by an event or a wall is reached from its nearest reachable neighbour,
     // so the player stands next to it and acts on it on arrival (MV's touch movement does the same).
     routeToCell(cellX, cellY) {
+      // A click on the wrapped edge names a cell outside the map; on a looping axis that is the
+      // far-side copy of the cell (MV wraps the click through roundX/roundY).
+      [cellX, cellY] = wrapCell(cellX, cellY);
       const fromX = this.mover.x, fromY = this.mover.y;
       if (cellX === fromX && cellY === fromY) return [];
       const direct = this.findRoute(fromX, fromY, cellX, cellY);
@@ -1128,7 +1303,10 @@ export async function startMwgPlayer(canvas, project) {
     finishPointerAction() {
       const { x, y } = this.pointerAction;
       this.pointerAction = null;
-      const dx = x - this.mover.x, dy = y - this.mover.y;
+      let dx = x - this.mover.x, dy = y - this.mover.y;
+      // Map looping: an event at the far edge is adjacent across the seam.
+      if (loopX) { if (dx > map.width / 2) dx -= map.width; else if (dx < -map.width / 2) dx += map.width; }
+      if (loopY) { if (dy > map.height / 2) dy -= map.height; else if (dy < -map.height / 2) dy += map.height; }
       if (Math.abs(dx) + Math.abs(dy) === 1) { this.facing = facingOf(dx, dy); this.mover.turnTo(dx, dy); }
       this.runEventAt(x, y, 'action');
     }
@@ -1146,26 +1324,23 @@ export async function startMwgPlayer(canvas, project) {
     menuAllowed() {
       return !this.dialogue && !this.eventRunning && !this.menuOpen && this.rpgExtra?.system?.menuAccess !== false && !this.mover?.isMoving;
     }
-    // Breadth-first search over the cells the player can enter, with the same rules as the keyboard.
+    // Shortest route over the cells the player can enter, with the same rules as the keyboard.
+    // mwg's `shortestPath` runs the weighted flood and walks the cheapest chain back, so the
+    // player only supplies the cells, their neighbours (wrapped at the map seam) and `canStep`.
     // Returns the cells after the start up to the target, or null when there is no route.
     findRoute(fromX, fromY, toX, toY) {
       if (fromX === toX && fromY === toY) return null;
       if (toX < 0 || toY < 0 || toX >= map.width || toY >= map.height) return null;
-      const previous = new Map([[fromY * map.width + fromX, null]]);
-      const queue = [[fromX, fromY]];
-      for (let head = 0; head < queue.length; head++) {
-        const [x, y] = queue[head];
-        for (const [dx, dy] of [[0, -1], [0, 1], [-1, 0], [1, 0]]) {
-          const nextX = x + dx, nextY = y + dy;
-          if (nextX < 0 || nextY < 0 || nextX >= map.width || nextY >= map.height) continue;
-          const key = nextY * map.width + nextX;
-          if (previous.has(key) || !this.canStep(nextX, nextY, dx, dy)) continue;
-          previous.set(key, [x, y]);
-          if (nextX === toX && nextY === toY) return tracePath(previous, map.width, fromX, fromY, toX, toY);
-          queue.push([nextX, nextY]);
-        }
-      }
-      return null;
+      if (typeof mwg.shortestPath !== 'function') return null;   // an older library: no click routing
+      const path = mwg.shortestPath([fromX, fromY], [toX, toY], {
+        key: ([x, y]) => y * map.width + x,
+        neighbors: ([x, y]) => [[0, -1], [0, 1], [-1, 0], [1, 0]]
+          .map(([dx, dy]) => [...wrapCell(x + dx, y + dy), dx, dy])
+          .filter(([nextX, nextY]) => nextX >= 0 && nextY >= 0 && nextX < map.width && nextY < map.height),
+        cost: () => 1,
+        canEnter: ([nextX, nextY, dx, dy]) => this.canStep(nextX, nextY, dx, dy),
+      });
+      return path && path.length > 1 ? path.slice(1).map(([x, y]) => [x, y]) : null;
     }
     // Game_Player.makeEncounterCount: re-armed on entering the map, on Change Encounter (136) and before each battle.
     rearmEncounter() {
@@ -1216,8 +1391,9 @@ export async function startMwgPlayer(canvas, project) {
       const [x, y] = this.targetCell();
       if (this.runEventAt(x, y, 'action')) return true;
       if (!this.tileFlagAt(x, y, TILE_FLAG_COUNTER, [0, 1, 2, 3])) return false;
-      const [dx, dy] = [x - position.x, y - position.y];
-      return this.runEventAt(x + dx, y + dy, 'action');
+      const [dx, dy] = DIRECTION_STEPS[this.facing] || [0, 0];
+      const [behindX, behindY] = wrapCell(x + dx, y + dy);
+      return this.runEventAt(behindX, behindY, 'action');
     }
     // Game_CharacterBase.increaseSteps: a step that lands on a ladder tile turns the character to face up.
     faceUpOnLadder(x, y) {
@@ -1239,8 +1415,13 @@ export async function startMwgPlayer(canvas, project) {
       }
       this.screenFlash({ color: 0xff0000, peak: 128 / 255, duration: 8 / 60, wait: false });
     }
-    targetCell() { const offsets = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] }; const [dx, dy] = offsets[this.facing]; return [position.x + dx, position.y + dy, 'action']; }
+    targetCell() {
+      const [dx, dy] = DIRECTION_STEPS[this.facing] || [0, 0];
+      const [x, y] = wrapCell(position.x + dx, position.y + dy);
+      return [x, y, 'action'];
+    }
     canStep(x, y, dx, dy) {
+      [x, y] = wrapCell(x, y);
       if (x < 0 || y < 0 || x >= map.width || y >= map.height) return false;
       if (this.routeThrough.get('player') === true) return true;
       if (this.activeVehicle && this.usesVehiclePassability()) return this.vehicleCanEnter(x, y);
@@ -1424,6 +1605,7 @@ export async function startMwgPlayer(canvas, project) {
       const actorName = id => this.rpgExtra.actors?.[String(id)]?.name ?? project.database?.actors?.[Number(id)]?.name ?? '';
       const resolved = escaped
         .replace(/\\V\[(\d+)\]/gi, (_, id) => String(this.gameState?.variable?.(String(Number(id))) ?? 0))
+        .replace(/\\T\[(\d+)\]/gi, (_, id) => String(this.rpgExtra.strings?.[Number(id)] ?? ''))
         .replace(/\\N\[(\d+)\]/gi, (_, id) => actorName(id))
         .replace(/\\PN/gi, () => this.rpgExtra.playerName || actorName((this.rpgExtra.party || [])[0]))
         .replace(/\\P\[(\d+)\]/gi, (_, n) => actorName((this.rpgExtra.party || [])[Number(n) - 1]))
@@ -1459,6 +1641,18 @@ export async function startMwgPlayer(canvas, project) {
     }
     async setMapSettings(settings) {
       if (!settings?.kind || !isXp || !assetRoot || !mwg.TiledSprite) return;
+      if (settings.kind === 'fogTone') {
+        // XP 205 Change Fog Color Tone [red, green, blue, gray, duration]: interpolate the colour
+        // part over the duration (the tint is a multiply, so brightening and the gray
+        // desaturation still cannot show — a display filter is needed for those).
+        const target = (settings.tone || [0, 0, 0]).slice(0, 4).map(value => Number(value || 0));
+        this.fogToneFrom = (this.fogToneCurrent || [0, 0, 0]).slice(0, 3);
+        this.fogToneTarget = target;
+        this.fogToneElapsed = 0;
+        this.fogToneDuration = Math.max(0, Number(settings.duration) || 0);
+        if (!this.fogToneDuration) { this.fogToneCurrent = target; this.applyFogTone(); }
+        return;
+      }
       if (settings.kind === 'battleback') {
         console.warn(`MWGP XP map battleback is not rendered: ${settings.name || '(none)'}`);
         return;
@@ -1470,13 +1664,41 @@ export async function startMwgPlayer(canvas, project) {
       if (!url) { if (settings.kind === 'panorama') this.panorama = null; else this.fog = null; return; }
       try { await loadResource(url); } catch { console.warn(`MWGP XP map ${settings.kind} asset is missing: ${settings.name}`); return; }
       const visual = new mwg.TiledSprite({ texture: mwg.Resources.texture(url), width: game.width, height: game.height });
+      // XP 205 Map Settings: the fog blend type (0 normal, 1 add, 2 subtract). Pixi has no subtractive
+      // blend mode, so type 2 stays normal and warns once. Panorama carries no blend type.
+      const blendType = Number(settings.blendType) || 0;
+      if (blendType === 1) visual.blendMode = 'add';
+      else if (blendType === 2) {
+        this.blendWarned ||= new Set();
+        if (!this.blendWarned.has('fogSubtract')) {
+          this.blendWarned.add('fogSubtract');
+          console.warn('MWGP XP fog blend type 2 (subtract) has no Pixi/WebGL blend mode; the fog is drawn normally');
+        }
+      }
       if (settings.kind === 'panorama') { this.panorama = visual; if (this.stage.addChildAt) this.stage.addChildAt(visual, 0); else this.stage.addChild(visual); }
-      else { visual.alpha = Math.max(0, Math.min(1, Number(settings.opacity ?? 0) / 255)); this.fog = visual; if (this.stage.addChildAt) this.stage.addChildAt(visual, 2); else this.stage.addChild(visual); }
+      else { visual.alpha = Math.max(0, Math.min(1, Number(settings.opacity ?? 0) / 255)); this.fog = visual; this.applyFogTone(); if (this.stage.addChildAt) this.stage.addChildAt(visual, 2); else this.stage.addChild(visual); }
+    }
+    // XP 205 Change Fog Color Tone, approximated as a multiply tint: interpolated over the command's
+    // duration. Brightening (positive channel offsets) and the gray (desaturation) still cannot show.
+    updateFogTone(dt) {
+      if (!this.fogToneTarget || !(this.fogToneDuration > 0)) return;
+      this.fogToneElapsed = Math.min(this.fogToneDuration, (this.fogToneElapsed || 0) + dt);
+      const k = this.fogToneElapsed / this.fogToneDuration;
+      const from = this.fogToneFrom || [0, 0, 0], target = this.fogToneTarget;
+      this.fogToneCurrent = [0, 1, 2].map(index => from[index] + (target[index] - from[index]) * k);
+      this.applyFogTone();
+      if (k >= 1) { this.fogToneTarget = null; this.fogToneDuration = 0; }
+    }
+    applyFogTone() {
+      if (!this.fog) return;
+      const channel = value => Math.round(255 * Math.max(0, Math.min(1, (255 + Math.min(0, Number(value || 0))) / 255)));
+      const [red, green, blue] = this.fogToneCurrent || [0, 0, 0];
+      this.fog.tint = (channel(red) << 16) | (channel(green) << 8) | channel(blue);
     }
     // 103 Input Number: the game's own digit entry (entry.js), not a browser prompt.
     async inputNumber(state, command) {
       const variable = String(command.inputNumber.variable);
-      const digits = Math.max(1, Math.min(9, Number(command.inputNumber.digits) || 1));
+      const digits = Math.max(1, Math.min(8, Number(command.inputNumber.digits) || 1));
       const current = Number(state.game.variable(variable) || 0);
       const value = await runNumberInput({ present: request => this.presentDialogue(request), digits, current, terms: project.database?.system?.terms });
       if (value === null || value === undefined) return;
@@ -1485,8 +1707,9 @@ export async function startMwgPlayer(canvas, project) {
     }
     // 303 Name Input Processing: names the target actor (menus, battles and \N follow the record name).
     async inputName(state, command) {
-      const maxLength = Math.max(1, Math.min(32, Number(command.inputName?.maxLength) || 12));
-      const actorId = Number(command.inputName?.actorId || 0);
+      const { target = "player", actorId: rawActorId, maxLength: rawMaxLength } = command.inputName || {};
+      const maxLength = Math.max(1, Math.min(32, Number(rawMaxLength) || 12));
+      const actorId = Number(rawActorId || 0);
       const record = actorId > 0 ? this.actorRecord(actorId) : null;
       const current = String(record?.name || (actorId > 0 ? project.database?.actors?.[actorId]?.name : '') || this.rpgExtra.playerName || '');
       const entered = await runNameInput({ present: request => this.presentDialogue(request), maxLength, current, terms: project.database?.system?.terms });
@@ -1496,13 +1719,19 @@ export async function startMwgPlayer(canvas, project) {
       this.rpgExtra.playerName = value || current || 'Player';
     }
     presentDialogue(request) {
+      const rawText = String(request.text ?? '');
+      if (/\\E/i.test(rawText) && (Number(this.rpgExtra.system?.maniacMessageHook?.flags) & 1)) {
+        return this.runManiacMessageHook(1).then(() => this.presentDialogue({ ...request, text: rawText.replace(/\\E/gi, '') }));
+      }
+      const hookOpen = this.runManiacMessageHook(2);
       // A portrait arrives as the converter's `{ name, index }` face reference; a face whose sheet did not load shows the text alone.
       const face = request.portrait?.name !== undefined ? portraitSheets.get(request.portrait.name) : null;
-      return new Promise(resolve => {
+      let blitQueue = Promise.resolve();
+      return Promise.resolve(hookOpen).then(() => new Promise(resolve => {
         this.dialogue = true;
-        const box = createDialogueBox(mwg, { width: Math.max(320, game.width - 48), height: this.messageBoxHeight(face ? 'portrait' : 'normal'), pages: [{ text: this.resolveEscapeCodes(request.text), speaker: request.speaker, portrait: face ? face.get(request.portrait.index) : undefined }], choices: (request.choices || []).map(choice => ({ ...choice, text: this.resolveEscapeCodes(choice.text) })), dims: !isXp && this.messageOptions.frame === 1, anchor: this.messageAnchor(), onDone: chosen => { this.windows.pop(); this.dialogue = null; this.confirmLock = true; this.confirmLockUntil = performance.now() + 180; resolve(chosen); } });
+        const box = createDialogueBox(mwg, { width: Math.max(320, game.width - 48), height: this.messageBoxHeight(face ? 'portrait' : 'normal'), pages: [{ text: this.resolveEscapeCodes(request.text), speaker: request.speaker, portrait: face ? face.get(request.portrait.index) : undefined }], choices: (request.choices || []).map(choice => ({ ...choice, text: this.resolveEscapeCodes(choice.text) })), dims: !isXp && this.messageOptions.frame === 1, anchor: this.messageAnchor(), onCharacter: () => { blitQueue = blitQueue.then(() => this.runManiacMessageHook(8)).catch(error => console.warn('MWGP Maniac message blit hook failed', error)); }, onDone: chosen => { this.windows.pop(); this.dialogue = null; this.confirmLock = true; this.confirmLockUntil = performance.now() + 180; Promise.all([this.runManiacMessageHook(4), blitQueue]).catch(error => console.warn('MWGP Maniac message closing hook failed', error)).finally(() => resolve(chosen)); } });
         this.windows.push(box);
-      });
+      }));
     }
     runBranch(commands) {
       if (!commands?.length) return Promise.resolve();
@@ -1525,6 +1754,28 @@ export async function startMwgPlayer(canvas, project) {
         this.commonEventDepth--;
       }
     }
+    async runCommonEventVariable(spec) {
+      let id = Number(this.gameState.variable(String(spec?.variable)) || 0);
+      if (spec?.indirect) id = Number(this.gameState.variable(String(id)) || 0);
+      await this.runCommonEvent(id);
+    }
+    async runEventPage(spec) {
+      const eventId = spec?.eventIdVar !== undefined
+        ? Number(this.gameState.variable(String(spec.eventIdVar)) || 0)
+        : spec?.eventId === 'self' ? this.currentEvent?.id : spec?.eventId;
+      const resolvedEventId = Number(eventId) === 10005 ? this.currentEvent?.id : eventId;
+      const event = (mapEntry?.mwgEvents || []).find(candidate => String(candidate.id) === String(resolvedEventId));
+      const pageNumber = Math.trunc(Number(spec?.pageVar !== undefined
+        ? this.gameState.variable(String(spec.pageVar))
+        : spec?.page));
+      const page = pageNumber > 0 ? event?.pages?.[pageNumber - 1] : null;
+      if (!page) { console.warn('MWGP called event page is unavailable on the current map', spec); return; }
+      this.eventPageDepth ||= 0;
+      if (this.eventPageDepth >= 32) { console.warn('MWGP called event page recursion exceeded 32 calls; stopping this branch', spec); return; }
+      this.eventPageDepth++;
+      try { await this.runNestedPage(page, this.currentEvent); }
+      finally { this.eventPageDepth--; }
+    }
     async presentChoice(command) {
       const chosen = await this.presentDialogue({ text: command.ask || '', portrait: command.portrait, choices: command.choices || [] });
       return this.runBranch((command.branches || [])[Number(chosen)]);
@@ -1534,8 +1785,28 @@ export async function startMwgPlayer(canvas, project) {
       const goods = (spec?.goods || []).filter(entry => Number(entry?.id) > 0);
       if (!goods.length) return;
       const state = { gold: Number(this.rpgExtra.gold || 0) };
-      await runShop({ database: project.database || {}, state, items: this.rpgExtra.items ||= {}, weapons: this.rpgExtra.weapons ||= {}, armors: this.rpgExtra.armors ||= {}, goods, present: request => this.presentDialogue(request) });
+      const traded = await runShop({ database: project.database || {}, state, items: this.rpgExtra.items ||= {}, weapons: this.rpgExtra.weapons ||= {}, armors: this.rpgExtra.armors ||= {}, goods, present: request => this.presentDialogue(request) });
       this.rpgExtra.gold = state.gold;
+      // RM2000/2003 shops carry arms that run depending on whether anything was bought or sold.
+      await this.runBranch(traded ? spec.transaction : spec.noTransaction);
+    }
+    // RM2000/2003 Inn: offers a night for the price; staying pays, restores the whole party and runs the Stay arm.
+    async openInn(spec) {
+      const price = Number(spec?.price || 0);
+      const currency = project.database?.system?.currencyUnit || 'G';
+      let stay = false;
+      if (Number(this.rpgExtra.gold || 0) >= price) {
+        const chosen = await this.presentDialogue({ text: `Stay for ${price}${currency}?`, choices: [{ text: 'Stay', value: 0 }, { text: 'Cancel', value: 1 }] });
+        stay = Number(chosen) === 0;
+      }
+      if (stay) {
+        this.rpgExtra.gold = Number(this.rpgExtra.gold || 0) - price;
+        for (const id of this.rpgExtra.party || []) {
+          const record = this.actorRecord(id);
+          record.states = []; record.hp = record.maxHp; record.mp = record.maxMp; record.dead = false;
+        }
+      }
+      await this.runBranch(stay ? spec.stay : spec.noStay);
     }
     // Change Weather (236): particles on the weather layer; a screen tint only when the layer could not be made.
     setWeather(weather) {
@@ -1573,8 +1844,43 @@ export async function startMwgPlayer(canvas, project) {
         return;
       }
     }
-    troopPageActive(conditions, phase = 'start') {
+    troopPageActive(conditions, phase = 'start', activity = {}) {
       if (!conditions || typeof conditions !== 'object') return true;
+      if (conditions.engine === 'lcf') {
+        if (conditions.noCondition) return false;
+        if (conditions.unsupportedCondition) {
+          const key = `${activity.troopId}:${activity.pageId}:lcf-condition`;
+          this.warnedLcfTroopConditions ||= new Set();
+          if (!this.warnedLcfTroopConditions.has(key)) { this.warnedLcfTroopConditions.add(key); console.warn('MWGP troop event condition is not supported', { troopId: activity.troopId, pageId: activity.pageId }); }
+          return false;
+        }
+        const beforeAction = conditions.turnValid || conditions.turnActor || conditions.turnEnemy || conditions.commandActor;
+        const afterAction = conditions.switchA !== undefined || conditions.switchB !== undefined || conditions.variable !== undefined || conditions.enemyHp || conditions.actorHp;
+        if (phase === 'beforeAction' && !beforeAction) return false;
+        if (phase === 'afterAction' && !afterAction) return false;
+        if (conditions.switchA !== undefined && !this.gameState.switch(String(conditions.switchA))) return false;
+        if (conditions.switchB !== undefined && !this.gameState.switch(String(conditions.switchB))) return false;
+        if (conditions.variable !== undefined && Number(this.gameState.variable(String(conditions.variable)) || 0) < Number(conditions.variableAtLeast || 0)) return false;
+        if (conditions.turnValid) {
+          const turn = Number(activity.turn ?? this.battleTurn ?? 0), first = Number(conditions.turnA || 0), interval = Number(conditions.turnB || 0);
+          if (turn < first || (interval > 0 && turn % interval !== first % interval)) return false;
+        }
+        if (conditions.commandActor && (Number(activity.actorId) !== Number(conditions.commandActor.actorId) || Number(activity.commandId) !== Number(conditions.commandActor.commandId))) return false;
+        const matchesTurns = (count, first, interval) => count >= Number(first || 0) && (!(Number(interval) > 0) || count % Number(interval) === Number(first || 0) % Number(interval));
+        if (conditions.turnActor && (Number(activity.actorId) !== Number(conditions.turnActor.actorId) || !matchesTurns(Number(activity.battlerTurn ?? activity.turn), conditions.turnActor.first, conditions.turnActor.interval))) return false;
+        if (conditions.turnEnemy && (activity.sourceKind !== 'enemy' || Number(activity.enemyIndex) !== Number(conditions.turnEnemy.index) || !matchesTurns(Number(activity.battlerTurn ?? activity.turn), conditions.turnEnemy.first, conditions.turnEnemy.interval))) return false;
+        if (conditions.enemyHp) {
+          const enemy = this.battleEnemies?.[Number(conditions.enemyHp.index)];
+          const percent = enemy && enemy.maxHp > 0 ? enemy.hp / enemy.maxHp * 100 : -1;
+          if (!enemy || enemy.appeared === false || percent < Number(conditions.enemyHp.min) || percent > Number(conditions.enemyHp.max)) return false;
+        }
+        if (conditions.actorHp) {
+          const actor = this.battleActors?.find(entry => Number(entry.actorId) === Number(conditions.actorHp.actorId));
+          const percent = actor && actor.maxHp > 0 ? actor.hp / actor.maxHp * 100 : -1;
+          if (!actor || percent < Number(conditions.actorHp.min) || percent > Number(conditions.actorHp.max)) return false;
+        }
+        return true;
+      }
       if (conditions.switchValid && !this.gameState.switch(String(conditions.switchId))) return false;
       if (conditions.actorValid && !(this.rpgExtra.party || []).includes(Number(conditions.actorId))) return false;
       if (conditions.enemyValid) {
@@ -1599,18 +1905,19 @@ export async function startMwgPlayer(canvas, project) {
       if (conditions.turnEnding && phase !== 'turn') return false;
       return true;
     }
-    async runBattleTroopEvents(troopId, phase = 'start') {
+    async runBattleTroopEvents(troopId, phase = 'start', activity = {}) {
       const pages = this.projectTroopEvents?.[String(troopId)] || project.database?.troopEvents?.[String(troopId)] || [];
       for (const [pageIndex, page] of pages.entries()) {
         const span = Number(page.span || 0);
-        if (span === 0 && phase !== 'start') continue;
-        if (span === 1 && phase !== 'turn') continue;
-        if (span === 2 && phase !== 'turn') continue;
+        const lcf = page.engine === 'lcf';
+        if (!lcf && span === 0 && phase !== 'start') continue;
+        if (!lcf && span === 1 && phase !== 'turn') continue;
+        if (!lcf && span === 2 && phase !== 'turn') continue;
         const key = String(troopId) + ':' + String(pageIndex);
-        if ((span === 0 || span === 2) && this.battleTriggeredPages?.has(key)) continue;
-        if (!this.troopPageActive(page.conditions, phase)) continue;
-        try { await this.runBranch(prepareEventCommands(page.commands || [], this));
-          if (span === 0 || span === 2) this.battleTriggeredPages.add(key);
+        if ((lcf || span === 0 || span === 2) && this.battleTriggeredPages?.has(key)) continue;
+        if (!this.troopPageActive({ ...page.conditions, ...(lcf ? { engine: 'lcf' } : {}) }, phase, { ...activity, troopId, pageId: pageIndex })) continue;
+        try { await this.runNestedPage(page, lcf ? null : this.currentEvent);
+          if (lcf || span === 0 || span === 2) this.battleTriggeredPages.add(key);
         } catch (error) { console.warn('MWGP troop event failed; continuing battle', error); }
       }
     }
@@ -1634,6 +1941,10 @@ export async function startMwgPlayer(canvas, project) {
     enemyTransform(spec) {
       const target = project.database?.enemies?.[Number(spec.enemyId)];
       for (const enemy of this.battleEnemyTargets(spec, 'enemyTransform')) { if (target) { enemy.source = target; enemy.hp = enemy.mhp; enemy.mp = enemy.mmp; } }
+    }
+    // 2003 Force Flee on enemies: they leave the fight (the runner counts an escaped enemy as gone).
+    enemyFlee(spec) {
+      for (const enemy of this.battleEnemyTargets(spec, 'enemyFlee')) enemy.escaped = true;
     }
     enemyAppear(spec) {
       const index = Number(spec?.index);
@@ -1752,6 +2063,7 @@ export async function startMwgPlayer(canvas, project) {
       const records = Object.fromEntries(party.map(id => [id, this.actorRecord(id)]));
       this.battleTurn = 0;
       this.battleTriggeredPages = new Set();
+      this.activeBattleOptions = null;
       // BattleManager.playBattleBgm: the battle BGM (System.json, or Change Battle BGM) replaces the map music, which
       // resumes afterwards. Victory and defeat jingles follow Change Victory/Defeat ME.
       const audioSystem = project.audio?.system || {};
@@ -1767,28 +2079,40 @@ export async function startMwgPlayer(canvas, project) {
       let result;
       try {
         result = await runBattle({
-          database, troopId, party, records, items: this.rpgExtra.items, canEscape: spec.canEscape === true, canLose: spec.canLose === true, encounter: spec.encounter === true, commandRemember: this.playerOptions().commandRemember === true,
+          database, troopId, party, records, items: this.rpgExtra.items, canEscape: spec.canEscape === true && this.rpgExtra.system?.battleEscape !== false, canLose: spec.canLose === true, encounter: spec.encounter === true, commandRemember: this.playerOptions().commandRemember === true, atbMode: this.project.source?.engine === 'rpg-maker-2003' && this.rpgExtra.system?.atbMode === true,
           present: request => { this.refreshBattleStage(); return this.presentDialogue(request); },
           variable: key => (String(key).startsWith('switch:') ? this.gameState.switch(String(key).slice(7)) : this.gameState.variable(String(key))),
           hooks: {
             listOrder: (className, entries) => this.rgss?.listHook?.(className, entries),
-            onSetup: ({ actors, enemies }) => { engine?.begin({ troopId }); this.battleEnemies = enemies; this.battleHero = actors[0]; return this.buildBattleStage(enemies, actors).catch(error => console.warn('MWGP battle stage unavailable', error)); },
+            getActorBattleCommands: actor => actor.record.battleCommands ?? actor.source.battleCommands,
+            onSetup: ({ actors, enemies }) => { engine?.begin({ troopId }); this.battleEnemies = enemies; this.battleActors = actors; this.battleHero = actors[0]; return this.buildBattleStage(enemies, actors).catch(error => console.warn('MWGP battle stage unavailable', error)); },
             onControls: controls => { this.battleControls = controls; },
+            getBattleOptions: () => this.activeBattleOptions,
+            onBeforeAction: ({ action, turn }) => {
+              for (const [index, page] of (this.projectTroopEvents?.[String(troopId)] || project.database?.troopEvents?.[String(troopId)] || []).entries()) {
+                if (page.engine === 'lcf') this.battleTriggeredPages.delete(`${troopId}:${index}`);
+              }
+              return this.runBattleTroopEvents(troopId, 'beforeAction', { actorId: action?.subject?.actorId, enemyIndex: action?.subject?.isActor ? undefined : action?.subject?.index, sourceKind: action?.subject?.isActor ? 'actor' : 'enemy', commandId: action?.commandId, turn, battlerTurn: action?.subject?.battleTurn });
+            },
             skillCost: engine ? use => engine.skillCost(use) : undefined,
             applyAction: engine ? use => engine.applyAction(use) : undefined,
             counterRates: engine ? use => engine.counterRates(use) : undefined,
             onUse: use => this.battleUse(use),
+            commonEvent: eventId => this.runCommonEvent(eventId),
+            maniacHook: (type, values) => this.runManiacHook(type, values),
             onVictory: () => { for (const entry of this.battleActorSprites || []) if (entry.actor.alive) { entry.hold = 'victory'; this.svMotion(entry.actor, 'victory'); entry.motion.oneShot = false; } },
             onEffect: effect => { this.battleEffect(effect); this.refreshBattleStage(); },
             onStart: () => this.runBattleTroopEvents(troopId, 'start'),
             onTurn: () => { this.battleTurn++; return this.runBattleTroopEvents(troopId, 'turn'); },
+            onAction: ({ action, turn }) => this.runBattleTroopEvents(troopId, 'afterAction', { actorId: action?.subject?.actorId, enemyIndex: action?.subject?.isActor ? undefined : action?.subject?.index, sourceKind: action?.subject?.isActor ? 'actor' : 'enemy', turn, battlerTurn: action?.subject?.battleTurn }),
             gainGold: amount => { this.rpgExtra.gold = Math.max(0, (this.rpgExtra.gold || 0) + amount); },
             gainItem: (kind, id, count) => { const store = this.rpgExtra[stores[kind]] ||= {}; store[String(id)] = (store[String(id)] || 0) + count; }
           }
         });
-      } finally { engine?.end(); this.battleEnemies = null; this.battleHero = null; this.battleControls = null; this.destroyBattleStage(); }
+      } finally { engine?.end(); this.battleEnemies = null; this.battleActors = null; this.battleHero = null; this.battleControls = null; this.activeBattleOptions = null; this.destroyBattleStage(); }
       if (result.outcome === 'win') this.rpgExtra.winCount = (this.rpgExtra.winCount || 0) + 1;
       else if (result.outcome === 'escape') this.rpgExtra.escapeCount = (this.rpgExtra.escapeCount || 0) + 1;
+      else if (result.outcome === 'lose') this.rpgExtra.defeatCount = (this.rpgExtra.defeatCount || 0) + 1;
       if (this.audio) {
         const me = result.outcome === 'win' ? (this.rpgExtra.system?.victoryMe !== undefined ? this.rpgExtra.system.victoryMe : audioSystem.victoryMe)
           : result.outcome === 'lose' ? (this.rpgExtra.system?.defeatMe !== undefined ? this.rpgExtra.system.defeatMe : audioSystem.defeatMe) : null;
@@ -1864,24 +2188,307 @@ export async function startMwgPlayer(canvas, project) {
     }
     async modifyVariable(state, command) {
       const spec = command.modifyVariable || {};
-      const current = Number(state.game.variable(String(spec.target)) || 0);
       const operandSpec = spec.operand;
-      const operand = operandSpec?.variable !== undefined
+      const resolveGameData = data => {
+        const key = data?.kind === 'actor' ? 'actor' : ['event', 'unifiedItemCount'].includes(data?.kind) ? 'id' : 'index';
+        if (!['actor', 'enemy', 'partyActor', 'event', 'unifiedItemCount'].includes(data?.kind) || !data[key] || typeof data[key] !== 'object') return data;
+        const selector = data[key];
+        let index = selector.value !== undefined ? Number(selector.value)
+          : selector.variable !== undefined ? Number(state.game.variable(String(selector.variable)) || 0)
+            : selector.variableVariable !== undefined ? Number(state.game.variable(String(state.game.variable(String(selector.variableVariable)))) || 0)
+              : selector.switch !== undefined ? Number(selector.indirect
+                ? state.game.variable(String(selector.switch)) : selector.switch) : 0;
+        if (selector.switch !== undefined) index = state.game.switch(String(index)) ? 1 : 0;
+        return { ...data, [key]: index };
+      };
+      const readLcfValue = value => {
+        if (value?.value !== undefined) return Number(value.value) || 0;
+        if (value?.variable !== undefined) return Number(state.game.variable(String(value.variable)) || 0);
+        if (value?.variableVariable !== undefined) return Number(state.game.variable(String(state.game.variable(String(value.variableVariable)))) || 0);
+        if (value?.switch !== undefined) {
+          const id = value.indirect ? state.game.variable(String(value.switch)) : value.switch;
+          return state.game.switch(String(id)) ? 1 : 0;
+        }
+        return 0;
+      };
+      const evaluateLcfExpression = expression => {
+        if (expression?.value !== undefined) return Number(expression.value) | 0;
+        if (expression?.ref !== undefined) {
+          const id = evaluateLcfExpression(expression.id);
+          const read = rawId => {
+            const numericId = Math.trunc(Number(rawId) || 0);
+            if (expression.ref === 8) return Number(state.game.variable(String(numericId)) || 0) | 0;
+            if (expression.ref === 9) return state.game.switch(String(numericId)) ? 1 : 0;
+            const indirectId = Math.trunc(Number(state.game.variable(String(numericId)) || 0)) | 0;
+            if (expression.ref === 13) return Number(state.game.variable(String(indirectId)) || 0) | 0;
+            if (expression.ref === 14) return state.game.switch(String(indirectId)) ? 1 : 0;
+            return 0;
+          };
+          return Array.isArray(id) ? id.map(read) : read(id);
+        }
+        if (Array.isArray(expression?.array)) return expression.array.flatMap(item => {
+          const value = evaluateLcfExpression(item);
+          return Array.isArray(value) ? value : [value];
+        });
+        const scalar = value => Array.isArray(value) ? Number(value[0] || 0) : Number(value || 0);
+        const clampInt32 = value => Math.max(-2147483648, Math.min(2147483647, Math.trunc(value)));
+        if (expression?.op >= 34 && expression.op <= 44) {
+          const target = expression.args?.[0];
+          if (![8, 9, 13, 14].includes(target?.ref)) {
+            const rightSide = evaluateLcfExpression(expression.args?.[1]);
+            console.warn('MWGP Maniac expression assignment has no supported variable/switch target; no value written', expression);
+            return Array.isArray(rightSide) ? rightSide : [rightSide];
+          }
+          const rawIds = evaluateLcfExpression(target.id), ids = (Array.isArray(rawIds) ? rawIds : [rawIds]).map(id => {
+            const numeric = Math.trunc(Number(id) || 0);
+            return target.ref === 13 || target.ref === 14 ? Math.trunc(Number(state.game.variable(String(numeric)) || 0)) : numeric;
+          });
+          const rightSide = evaluateLcfExpression(expression.args?.[1]);
+          const values = Array.isArray(rightSide) ? rightSide : [rightSide], assigned = [];
+          for (let index = 0; index < ids.length; index++) {
+            const id = ids[index], variableTarget = target.ref === 8 || target.ref === 13;
+            const current = variableTarget ? Number(state.game.variable(String(id)) || 0) : state.game.switch(String(id)) ? 1 : 0;
+            const operand = Number(expression.op === 34 ? (values[index] ?? 0) : (values[index] ?? values[values.length - 1] ?? 0));
+            let value = operand;
+            switch (expression.op) {
+              case 35: value = clampInt32(current + operand); break;
+              case 36: value = clampInt32(current - operand); break;
+              case 37: value = clampInt32(current * operand); break;
+              case 38: value = operand === 0 ? current : Math.trunc(current / operand); break;
+              case 39: value = operand === 0 ? 0 : current % operand; break;
+              case 40: value = current | operand; break;
+              case 41: value = current & operand; break;
+              case 42: value = current ^ operand; break;
+              case 43: value = current << operand; break;
+              case 44: value = (current >>> operand) | 0; break;
+            }
+            if (variableTarget) state.game.setVariable(String(id), value | 0);
+            else state.game.setSwitch(String(id), value > 0);
+            assigned.push(value | 0);
+          }
+          return assigned;
+        }
+        if (expression?.op === 66) {
+          const start = scalar(evaluateLcfExpression(expression.args[0])), end = scalar(evaluateLcfExpression(expression.args[1]));
+          const step = start <= end ? 1 : -1, values = [];
+          for (let value = start; step > 0 ? value <= end : value >= end; value += step) values.push(value | 0);
+          return values;
+        }
+        if (expression?.op === 67) {
+          const values = evaluateLcfExpression(expression.args[0]), index = scalar(evaluateLcfExpression(expression.args[1]));
+          return Array.isArray(values) && index >= 0 && index < values.length ? scalar(values[index]) : 0;
+        }
+        if (expression?.op === 64) {
+          const first = scalar(evaluateLcfExpression(expression.args[0]));
+          return first || scalar(evaluateLcfExpression(expression.args[1])) ? 1 : 0;
+        }
+        if (expression?.op === 65) {
+          const first = scalar(evaluateLcfExpression(expression.args[0]));
+          return first && scalar(evaluateLcfExpression(expression.args[1])) ? 1 : 0;
+        }
+        if (expression?.op === 72) {
+          return scalar(evaluateLcfExpression(expression.args[0]))
+            ? evaluateLcfExpression(expression.args[1]) : evaluateLcfExpression(expression.args[2]);
+        }
+        const evaluatedArgs = (expression?.args || []).map(evaluateLcfExpression).map(scalar);
+        const [left = 0, right = 0, third = 0, fourth = 0] = evaluatedArgs;
+        if (expression?.fn !== undefined) {
+          const args = [left, right, third, fourth], [a, b, c, d] = args;
+          switch (Number(expression.fn)) {
+            case 0: { const low = Math.min(a, b), high = Math.max(a, b); return Math.floor(Math.random() * (high - low + 1)) + low; }
+            case 1: {
+              const itemId = String(b), kind = Number(project.itemKinds?.[itemId] || 0);
+              const store = kind === 1 ? 'weapons' : kind >= 2 && kind <= 5 ? 'armors' : 'items';
+              if (a === 0) return Number(this.rpgExtra?.[store]?.[itemId] || 0);
+              if (a === 1) return (this.rpgExtra?.party || []).reduce((count, actorId) => {
+                const equips = this.actorRecord(actorId).equips || {};
+                return count + Object.values(equips).filter(equip => Number(equip?.id) === b && (store === 'items' ? equip?.kind !== 'weapon' && equip?.kind !== 'armor' : equip?.kind === (store === 'weapons' ? 'weapon' : 'armor'))).length;
+              }, 0);
+              console.warn('MWGP Maniac item expression uses an unsupported item query; reading 0', { operation: a, itemId: b }); return 0;
+            }
+            case 2: {
+              const eventId = b === 10001 ? 'player' : b === 10005 || b === 0 ? 'self' : String(b);
+              return Number(this.eventData(eventId, a) || 0);
+            }
+            case 3: return a === 15 ? b : Number(this.actorStat(b, a) || 0);
+            case 4: return Number(this.partyActorStat(b, a) || 0);
+            case 5: return Number(this.enemyStat(b, a) || 0);
+            case 6: {
+              const kinds = ['gold', 'timer', 'partySize', 'saveCount', 'battleCount', 'winCount', 'defeatCount', 'escapeCount', null, 'timer2', 'systemDate', 'systemTime', 'frameCount'];
+              const kind = kinds[a];
+              if (a === 8) return Number(this.audio?.midiTicksSync('bgm') || 0);
+              return kind ? Number(resolveGameDataOperand(this.rpgExtra, { mapId: Number(mapEntry?.id) || 0 }, { kind }) || 0) : 0;
+            }
+            case 7: return Math.trunc(Math.pow(a, b)) | 0;
+            case 8: return (a < 0 ? -1 : 1) * Math.trunc(Math.sqrt(Math.abs(a)) * b);
+            case 9: case 10: {
+              const angle = Math.fround(b === 0 ? a : Math.fround(a) / Math.fround(b));
+              const radians = Math.fround(angle * Math.PI / 180);
+              const trig = expression.fn === 9 ? Math.sin(radians) : Math.cos(radians);
+              return Math.trunc(Math.fround(Math.fround(trig) * Math.fround(c)));
+            }
+            case 11: return Math.trunc(Math.atan2(a, b) * 180 / Math.PI * c);
+            case 12: return Math.min(a, b);
+            case 13: return Math.max(a, b);
+            case 14: return Math.abs(a);
+            case 15: return a < b ? b : a > c ? c : a;
+            case 16: { const denominator = BigInt(Math.trunc(c)) || 1n; return Number(BigInt(Math.trunc(a)) * BigInt(Math.trunc(b)) / denominator); }
+            case 17: return Math.trunc(a / (b || 1) * c);
+            case 18: return a >= Math.min(b, c) && a <= Math.max(b, c) ? 1 : 0;
+            case 19: {
+              if (!d) return a;
+              return Number(BigInt(Math.trunc(a)) + (BigInt(Math.trunc(b)) - BigInt(Math.trunc(a))) * BigInt(Math.trunc(c)) / BigInt(Math.trunc(d)));
+            }
+            case 20: case 21: case 22: {
+              const start = Math.trunc(a), length = Math.max(0, Math.trunc(b));
+              if (!length) return 0;
+              let value = expression.fn === 21 ? Infinity : expression.fn === 22 ? -Infinity : 0;
+              for (let offset = 0; offset < length; offset++) {
+                const item = Number(state.game.variable(String(start + offset)) || 0);
+                value = expression.fn === 20 ? value + item : expression.fn === 21 ? Math.min(value, item) : Math.max(value, item);
+              }
+              return expression.fn === 20 ? clampInt32(value) : value;
+            }
+            default: console.warn('MWGP Maniac expression function is unsupported; reading 0', expression); return 0;
+          }
+        }
+        switch (Number(expression?.op)) {
+          case 24: return -left | 0;
+          case 25: return left ? 0 : 1;
+          case 26: return ~left;
+          case 48: return clampInt32(left + right);
+          case 49: return clampInt32(left - right);
+          case 50: return clampInt32(left * right);
+          case 51: return right === 0 ? left : Math.trunc(left / right);
+          case 52: return right === 0 ? 0 : left % right;
+          case 53: return left | right;
+          case 54: return left & right;
+          case 55: return left ^ right;
+          case 56: return left << right;
+          case 57: return (left >>> right) | 0;
+          case 58: return left === right ? 1 : 0;
+          case 59: return left >= right ? 1 : 0;
+          case 60: return left <= right ? 1 : 0;
+          case 61: return left > right ? 1 : 0;
+          case 62: return left < right ? 1 : 0;
+          case 63: return left !== right ? 1 : 0;
+          case 64: return left || right ? 1 : 0;
+          case 65: return left && right ? 1 : 0;
+          case 72: return left ? right : third;
+          default: console.warn('MWGP Maniac expression opcode is unsupported; reading 0', expression); return 0;
+        }
+      };
+      const evaluateLcfMath = math => {
+        const args = (math.args || []).map(readLcfValue);
+        const [first = 0, second = 0] = args;
+        const multiplier = Number(math.multiplier || 0);
+        const clampInt32 = value => Math.max(-2147483648, Math.min(2147483647, Math.trunc(value)));
+        switch (math.kind) {
+          case 'pow': return Math.trunc(Math.pow(first, second));
+          case 'sqrt': return (first < 0 ? -1 : 1) * Math.trunc(Math.sqrt(Math.abs(first)) * multiplier);
+          case 'sin': case 'cos': {
+            const angle = second === 0 ? Math.fround(first) : Math.fround(Math.fround(first) / Math.fround(second));
+            const radians = Math.fround(angle * Math.PI / 180);
+            const trig = math.kind === 'sin' ? Math.sin(radians) : Math.cos(radians);
+            return Math.trunc(Math.fround(Math.fround(trig) * Math.fround(multiplier)));
+          }
+          case 'atan2': return Math.trunc(Math.atan2(first, second) * 180 / Math.PI * multiplier);
+          case 'min': return Math.min(first, second);
+          case 'max': return Math.max(first, second);
+          case 'abs': return Math.abs(first);
+          case 'binary': {
+            let value;
+            switch (Number(math.operation)) {
+              case 1: value = first + second; break;
+              case 2: value = first - second; break;
+              case 3: value = first * second; break;
+              case 4: value = second === 0 ? first : Math.trunc(first / second); break;
+              case 5: value = second === 0 ? 0 : first % second; break;
+              case 6: value = first | second; break;
+              case 7: value = first & second; break;
+              case 8: value = first ^ second; break;
+              case 9: value = first << second; break;
+              case 10: value = first >>> second; break;
+              default: console.warn('MWGP LCF binary operand has an unsupported operation; reading 0', math); return 0;
+            }
+            return clampInt32(value);
+          }
+          case 'ternary': {
+            const [third = 0, fourth = 0] = args.slice(2);
+            const matches = [first === second, first >= second, first <= second, first > second, first < second, first !== second][Number(math.operation)];
+            return matches ? third : fourth;
+          }
+          case 'lerp': {
+            const [start = 0, end = 0, numerator = 0, denominator = 0] = args;
+            if (!denominator) return start;
+            const delta = BigInt(Math.trunc(end)) - BigInt(Math.trunc(start));
+            return Number(BigInt(Math.trunc(start)) + delta * BigInt(Math.trunc(numerator)) / BigInt(Math.trunc(denominator)));
+          }
+          case 'arraySum': case 'arrayMin': case 'arrayMax': {
+            const start = Math.trunc(first), length = Math.max(0, Math.trunc(second));
+            if (!length) return 0;
+            let value = math.kind === 'arrayMin' ? Infinity : math.kind === 'arrayMax' ? -Infinity : 0;
+            for (let offset = 0; offset < length; offset++) {
+              const item = Number(state.game.variable(String(start + offset)) || 0);
+              if (math.kind === 'arraySum') value += item;
+              else if (math.kind === 'arrayMin') value = Math.min(value, item);
+              else value = Math.max(value, item);
+            }
+            return math.kind === 'arraySum' ? clampInt32(value) : value;
+          }
+          default: console.warn('MWGP LCF math operand is unsupported; reading 0', math); return 0;
+        }
+      };
+      const operand = operandSpec?.lcfMath !== undefined
+        ? evaluateLcfMath(operandSpec.lcfMath)
+        : operandSpec?.lcfRandom !== undefined
+          ? (() => {
+            const [first, second] = (operandSpec.lcfRandom || []).map(readLcfValue);
+            const low = Math.min(first, second), high = Math.max(first, second);
+            return Math.floor(Math.random() * (high - low + 1)) + low;
+          })()
+        : operandSpec?.lcfExpression !== undefined
+          ? evaluateLcfExpression(operandSpec.lcfExpression)
+        : operandSpec?.variable !== undefined
         ? Number(state.game.variable(String(operandSpec.variable)) || 0)
+        : operandSpec?.variableVariable !== undefined
+          ? Number(state.game.variable(String(state.game.variable(String(operandSpec.variableVariable)))) || 0)
+        : operandSpec?.switch !== undefined
+          ? state.game.switch(String(operandSpec.indirect ? state.game.variable(String(operandSpec.switch)) : operandSpec.switch)) ? 1 : 0
         : operandSpec?.random
           ? Math.floor(Math.random() * (Number(operandSpec.random[1]) - Number(operandSpec.random[0]) + 1)) + Number(operandSpec.random[0])
           : operandSpec?.gameData
-            ? resolveGameDataOperand(this.rpgExtra, { playerX: this.mover?.x ?? 0, playerY: this.mover?.y ?? 0, mapId: Number(mapEntry?.id) ?? 0 }, operandSpec.gameData)
-            : operandSpec?.script
-              ? await this.evalScriptOperand(operandSpec.script, state)
-              : Number(operandSpec?.value ?? operandSpec ?? 0);
-      const value = spec.operation === 'set' ? operand
-        : spec.operation === 'add' ? current + operand
-        : spec.operation === 'subtract' ? current - operand
-          : spec.operation === 'multiply' ? current * operand
-            : spec.operation === 'divide' ? (operand === 0 ? 0 : current / operand)
-              : spec.operation === 'modulo' ? (operand === 0 ? 0 : current % operand) : current;
-      state.game.setVariable(String(spec.target), value);
+          ? operandSpec.gameData.kind === 'midiTicks'
+            ? Number(await this.audio?.midiTicks('bgm') || 0)
+            : resolveGameDataOperand(this.rpgExtra, { playerX: this.mover?.x ?? 0, playerY: this.mover?.y ?? 0, mapId: Number(mapEntry?.id) ?? 0, itemKinds: project.itemKinds, eventData: (id, sub) => this.eventData(id, sub), actorStat: (id, sub) => this.actorStat(id, sub), enemyStat: (index, sub) => this.enemyStat(index, sub), partyActorStat: (index, sub) => this.partyActorStat(index, sub) }, resolveGameData(operandSpec.gameData))
+        : operandSpec?.script
+          ? await this.evalScriptOperand(operandSpec.script, state)
+          : Number(operandSpec?.value ?? operandSpec ?? 0);
+      let range = Array.isArray(spec.targetRange) ? spec.targetRange.map(Number) : null;
+      if (Array.isArray(spec.targetRangeVariables)) range = spec.targetRangeVariables
+        .map(id => Number(state.game.variable(String(state.game.variable(String(id)))) || 0));
+      if (range) { if (range[0] > range[1]) range.reverse(); if (range[0] < 1) return; }
+      const indirectTarget = spec.targetVariable !== undefined
+        ? Number(state.game.variable(String(state.game.variable(String(spec.targetVariable)))) || 0) : null;
+      if (indirectTarget !== null && indirectTarget < 1) return;
+      const rubySemantics = spec.semantics === 'ruby';
+      const first = range ? range[0] : 0, last = range ? range[1] : 0;
+      for (let id = first; id <= last; id++) {
+        const target = range ? String(id) : String(indirectTarget ?? spec.target);
+        const current = Number(state.game.variable(target) || 0);
+        const value = spec.operation === 'set' ? operand
+          : spec.operation === 'add' ? current + operand
+            : spec.operation === 'subtract' ? current - operand
+              : spec.operation === 'multiply' ? current * operand
+                : spec.operation === 'divide' ? (rubySemantics ? rubyDivide(current, operand) : operand === 0 ? 0 : current / operand)
+                : spec.operation === 'modulo' ? (rubySemantics ? rubyModulo(current, operand) : operand === 0 ? 0 : current % operand)
+                  : spec.operation === 'bitOr' ? current | operand
+                    : spec.operation === 'bitAnd' ? current & operand
+                      : spec.operation === 'bitXor' ? current ^ operand
+                        : spec.operation === 'shiftLeft' ? current << operand
+                          : spec.operation === 'shiftRight' ? (current >>> operand) | 0 : current;
+        state.game.setVariable(target, value);
+      }
     }
     async evalScriptOperand(script, state) {
       // Control Set > Script: the raw eval result (not a truthiness test), so
@@ -1917,6 +2524,178 @@ export async function startMwgPlayer(canvas, project) {
       }
       this.routeOptions.set(target, { ...current, [option]: value });
       if (option === 'speed' && target === 'player') this.playerRouteSpeed = Number(value);
+      if (option === 'layer') this.refreshEventSprites();
+    }
+    eventLayerOffset(event) {
+      const layer = this.routeOptions.get(`event:${event.id}`)?.layer;
+      return layer === 0 ? -500 : layer === 2 ? 500 : 0;
+    }
+    movementAction(state, spec) {
+      const value = operand => operand?.variable !== undefined
+        ? Number(state.game.variable(String(operand.variable)) || 0) : Number(operand?.value || 0);
+      const id = Math.trunc(value(spec.target));
+      const target = id === 10001 ? 'player' : id === 0 || id === 10005 ? (this.currentEvent ? `event:${this.currentEvent.id}` : 'self') : `event:${id}`;
+      const parameter = spec.parameter === undefined ? 0 : value(spec.parameter);
+      switch (spec.action) {
+        case 'SetMoveSpeed': this.setRouteOption({ target, option: 'speed', value: Math.max(1, Math.min(6, parameter)) }); break;
+        case 'SetMoveFrequency': this.setRouteOption({ target, option: 'frequency', value: Math.max(1, Math.min(8, parameter)) }); break;
+        case 'SetTransparency': this.setTransparent({ target, value: parameter !== 0 }); break;
+        case 'SetFacingLocked': this.setRouteOption({ target, option: 'directionFix', value: parameter !== 0 }); break;
+        case 'SetLayer':
+          if (target === 'player' || ![0, 1, 2].includes(parameter)) { this.unsupportedCommand('movementAction', spec); break; }
+          this.setRouteOption({ target, option: 'layer', value: parameter });
+          break;
+        case 'SetAnimationType': {
+          if (![0, 1, 2, 3].includes(parameter)) { this.unsupportedCommand('movementAction', spec); break; }
+          this.setRouteOption({ target, option: 'walkAnimation', value: parameter === 0 || parameter === 1 });
+          this.setRouteOption({ target, option: 'stepAnimation', value: parameter === 2 });
+          this.setRouteOption({ target, option: 'directionFix', value: parameter === 1 || parameter === 3 });
+          break;
+        }
+        case 'StopMovement': {
+          for (const route of [...this.activeRoutes]) if (route.key === target) { this.activeRoutes.delete(route); route.resolve(); }
+          this.backgroundRoutes?.delete(target);
+          break;
+        }
+        case 'Event2Event': case 'FaceTowards': case 'FaceAway': {
+          const secondId = Math.trunc(parameter);
+          const secondTarget = secondId === 10001 ? 'player' : secondId === 0 || secondId === 10005 ? (this.currentEvent ? `event:${this.currentEvent.id}` : 'self') : `event:${secondId}`;
+          const entity = key => {
+            if (key === 'player') return { x: this.mover?.x ?? position.x, y: this.mover?.y ?? position.y, get facing() { return this._facing; }, set facing(value) { this._facing = value; } };
+            const eventId = key === 'self' ? String(this.currentEvent?.id ?? '') : key.startsWith('event:') ? key.slice(6) : '';
+            return (mapEntry?.mwgEvents || []).find(item => String(item.id) === eventId) || null;
+          };
+          const first = entity(target), second = entity(secondTarget);
+          if (!first || !second) { console.warn(`MWGP ${spec.action}: movement target is unavailable`, target, secondTarget); break; }
+          if (spec.action === 'Event2Event') { first.x = second.x; first.y = second.y; first.facing = second.facing || 'down'; }
+          else {
+            const dx = second.x - first.x, dy = second.y - first.y;
+            first.facing = facingOf(dx, dy);
+            if (spec.action === 'FaceAway') first.facing = facingOf(-dx, -dy);
+          }
+          if (target === 'player') {
+            this.facing = first.facing;
+            if (this.mover) { this.mover.x = first.x; this.mover.y = first.y; this.mover.facing = first.facing; }
+            position.x = first.x; position.y = first.y;
+          } else if (target.startsWith('event:')) {
+            const moving = this.eventMovers.get(String(target.slice(6)));
+            if (moving) { moving.x = first.x; moving.y = first.y; moving.facing = first.facing; }
+          }
+          this.refreshEventSprites();
+          break;
+        }
+        case 'SetFlying': case 'ChangeCharset/actor1':
+          this.unsupportedCommand('movementAction', spec);
+          break;
+        default: this.unsupportedCommand('movementAction', spec);
+      }
+    }
+    // 2000/2003 Control Variables > Event data: map id, position, facing (8 up, 6 right, 2 down, 4 left) and the position on
+    // the screen in the engine's 16-pixel tiles (x at the middle of the tile, y at its foot).
+    eventData(id, sub) {
+      let vehicleName = null;
+      if (id !== 'player' && id !== 'self') {
+        const specialId = Number(id);
+        if (specialId === 10001) id = 'player';
+        else if (specialId === 0 || specialId === 10005) id = 'self';
+        else if (specialId >= 10002 && specialId <= 10004) {
+          vehicleName = ['boat', 'ship', 'airship'][specialId - 10002];
+          id = `vehicle:${vehicleName}`;
+        }
+      }
+      const event = id === 'player' ? { x: this.mover?.x ?? position.x, y: this.mover?.y ?? position.y, facing: this.facing }
+        : vehicleName ? this.rpgExtra?.vehicles?.[vehicleName] ? { ...this.rpgExtra.vehicles[vehicleName], facing: this.activeVehicle === vehicleName ? this.facing : Number(this.rpgExtra.vehicles[vehicleName].facing || 2) } : null
+        : id === 'self' ? this.currentEvent : (mapEntry?.mwgEvents || []).find(candidate => String(candidate.id) === String(id));
+      if (!event) return 0;
+      if (sub === 0) {
+        if (vehicleName) return Number(event.mapId || 0);
+        if (project.source?.engine === 'rpg-maker-2000' && id !== 'player') return 0;
+        return Number(event.mapId ?? mapEntry?.id) || 0;
+      }
+      if (sub === 1) return event.x;
+      if (sub === 2) return event.y;
+      if (sub === 3) return Number.isFinite(Number(event.facing)) && Number(event.facing) !== 0
+        ? Number(event.facing) : ({ up: 8, right: 6, down: 2, left: 4 }[event.facing || 'down'] || 2);
+      const world = this.camera?.world || this.stage;
+      const unit = tileSize * (world?.scale?.x || 1);
+      return Math.round(sub === 4 ? ((world?.x || 0) / unit + event.x + 0.5) * 16 : ((world?.y || 0) / unit + event.y + 1) * 16);
+    }
+    // 2000/2003 Control Variables > Hero (kind 5): level, exp, current/max HP/MP,
+    // parameters and equipment ids — like the engine's ControlVariables::Actor.
+    actorStat(id, sub) {
+      const actor = project.database?.actors?.[Number(id)];
+      if (!actor) { console.warn(`MWGP actor operand names unknown actor ${id}; reading 0`); return 0; }
+      const record = this.actorRecord(id);
+      const klass = project.database?.classes?.[Number(actor?.classId)];
+      const level = Math.max(1, Number(record.level || 1));
+      switch (Number(sub)) {
+        case 0: return level;
+        case 1: return Number(record.exp ?? expForLevel(klass, level));
+        case 2: return Number(record.hp ?? 0);
+        case 3: return Number(record.mp ?? 0);
+        case 4: return Number(record.maxHp ?? 0);
+        case 5: return Number(record.maxMp ?? 0);
+        case 6: case 7: case 8: case 9: return Number(actorParamBase(actor, klass, { 6: 2, 7: 3, 8: 4, 9: 6 }[Number(sub)], level) || 0);
+        case 10: case 11: case 12: case 13: case 14: return Number(record.equips?.[String(Number(sub) - 9)]?.id || 0);
+        case 15: return Number(id);
+        case 16: return Number(this.battleActors?.find(battler => Number(battler.actorId) === Number(id))?.atbGauge || 0);
+        case 17: return level >= Number(actor.maxLevel || 99) ? -1 : Number(expForLevel(klass, level));
+        default: console.warn(`MWGP actor operand sub ${sub} has no player equivalent; reading 0`); return 0;
+      }
+    }
+    // RM2003 Control Variables > Enemy (kind 8), from the active troop runner.
+    enemyStat(index, sub) {
+      const enemy = this.battleEnemies?.[Number(index)];
+      if (!enemy) { console.warn(`MWGP enemy operand names unknown troop member ${index}; reading 0`); return 0; }
+      switch (Number(sub)) {
+        case 0: return Number(enemy.hp || 0);
+        case 1: return Number(enemy.mp || 0);
+        case 2: return Number(enemy.mhp || 0);
+        case 3: return Number(enemy.mmp || 0);
+        case 4: return Number(enemy.atk || 0);
+        case 5: return Number(enemy.def || 0);
+        case 6: return Number(enemy.mat || 0);
+        case 7: return Number(enemy.agi || 0);
+        case 8: return Number(enemy.member?.enemyId ?? enemy.source?.id ?? 0);
+        case 9: return Number(enemy.atbGauge || 0);
+        default: return 0;
+      }
+    }
+    partyActorStat(index, sub) {
+      const actorId = this.rpgExtra.party?.[Number(index)];
+      if (actorId === undefined) { console.warn(`MWGP party-member operand names unknown member ${index}; reading 0`); return 0; }
+      return this.actorStat(actorId, sub);
+    }
+    // 2000/2003 Key Input Processing (CommandKeyInputProc / KeyInputState.CheckInput): the value of the key asked for goes to the
+    // variable - arrows 1-4 (down, left, right, up), decision 5, cancel 6, shift 7, digits 10-19, operators 20-24. Without
+    // waiting it reads the keys held now; waiting it clears the variable, resets the triggers and waits for a fresh press, and
+    // a timed command stores the wait in tenths of a second.
+    async keyInput(state, spec) {
+      const input = mwg.Input, keys = spec.keys || {};
+      const check = action => (spec.wait ? input.justPressed(action) : input.isDown(action));
+      const poll = () => {
+        if (keys.operators) for (let i = 4; i >= 0; i--) if (check(`rm2kOperator${i}`)) return 20 + i;
+        if (keys.numbers) for (let i = 9; i >= 0; i--) if (check(`rm2kDigit${i}`)) return 10 + i;
+        if (keys.shift && check('dash')) return 7;
+        if (keys.cancel && check('rm2kCancel')) return 6;
+        if (keys.decision && check('confirm')) return 5;
+        for (const [name, value, action] of [['up', 4, 'up'], ['right', 3, 'right'], ['left', 2, 'left'], ['down', 1, 'down']]) if (keys[name] && check(action)) return value;
+        return 0;
+      };
+      if (!spec.wait) { state.game.setVariable(spec.variable, poll()); return; }
+      state.game.setVariable(spec.variable, 0);
+      await new Promise(resolve => requestAnimationFrame(resolve));   // RPG_RT always waits one frame: held keys do not count
+      let frames = 0;
+      while (!this.disposed) {
+        const key = poll();
+        if (key) {
+          state.game.setVariable(spec.variable, key);
+          if (spec.timeVariable !== undefined) state.game.setVariable(spec.timeVariable, Math.floor(frames * 10 / 60));
+          return;
+        }
+        frames++;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
     }
     // 2000/2003 Halt All Movement: every running route (the player's and the events') ends where it stands.
     haltMovement() {
@@ -1925,10 +2704,52 @@ export async function startMwgPlayer(canvas, project) {
     setRouteThrough(route) {
       this.routeThrough.set(String(route.target || 'player'), route.value === true);
     }
-    setRouteImage(route) {
+    refreshPartyVisuals({ refreshLeader = true } = {}) {
+      if (refreshLeader) {
+        const leaderId = Number(this.rpgExtra.party?.[0] || 0);
+        const leader = leaderId ? project.database?.actors?.[leaderId] : null;
+        const record = leaderId ? this.actorRecord(leaderId) : null;
+        const name = String(record?.characterName ?? leader?.characterName ?? '');
+        const index = Number(record?.characterIndex ?? leader?.characterIndex ?? 0);
+        if (!name) {
+          this.playerRouteImage = null;
+          if (this.player) this.player.visible = false;
+        } else {
+          const image = { name, index, direction: 2, pattern: 1 };
+          const sheet = eventSheets.get(name), geom = eventGeoms.get(name);
+          if (sheet && geom) {
+            this.setRouteImage({ target: 'player', image }, { rememberRoute: false });
+            if (this.player) this.player.visible = true;
+          } else console.warn(`MWGP party leader character sheet '${name}' is unavailable; keeping the current player sprite`);
+        }
+      }
+      this.buildFollowers(this.world);
+      this.updateCamera();
+    }
+    setRouteImage(route, { rememberRoute = true } = {}) {
       const target = String(route?.target || 'player');
       if (target === 'player') {
-        console.warn('MWGP movement route image for the player is not rendered dynamically; keeping the current player sheet', route?.image);
+        const image = route?.image;
+        const sheet = image?.name && eventSheets.get(image.name), geom = image?.name && eventGeoms.get(image.name);
+        if (!sheet || !geom) { console.warn('MWGP movement route image asset is unavailable for the player', image); return; }
+        const direction = this.mover?.facing || this.facing || 'down';
+        const directionCode = { down: 2, left: 4, right: 6, up: 8 }[direction] || Number(image.direction) || 2;
+        const pattern = Math.max(0, Math.min(2, Number(image.pattern ?? 1)));
+        const texture = safeCharacterCell(sheet, characterCellIndex(geom, image.index, directionCode, pattern), image.name);
+        const sprite = new mwg.AnimatedSprite({ texture });
+        (isXp ? addXpCharacterAnimations : addCharacterAnimations)(sprite, sheet, Number(image.index) || 0, geom.big);
+        sprite.play(`idle-${direction}`);
+        sprite.alpha = this.activeVehicle ? 0.45 : (this.player?.alpha ?? 1);
+        const size = characterPixelSize(geom, tileSize);
+        sprite.width = size.w; sprite.height = size.h; sprite.tint = 0xffffff;
+        const previous = this.player;
+        if (previous?.parent) {
+          sprite.zIndex = previous.zIndex;
+          previous.parent.addChild(sprite); previous.parent.removeChild(previous); previous.destroy?.();
+          this.player = sprite; this.playerSize = size;
+          if (this.mover) this.mover = new mwg.Rpg.GridMover(sprite, this.mover.x, this.mover.y, { tileWidth: tileSize, tileHeight: tileSize, speed: PLAYER_MOVE_SPEED, walkAnimation: d => `walk-${d}`, idleAnimation: d => `idle-${d}` });
+          this.playerRouteImage = rememberRoute ? { ...image } : null;
+        }
         return;
       }
       const eventId = target.startsWith('event:') ? target.slice(6) : '';
@@ -1938,18 +2759,76 @@ export async function startMwgPlayer(canvas, project) {
       this.refreshEventSprites();
     }
     async runMoveRoute(target, steps, options = {}) {
-      // A route with script steps runs as segments: movement chunks through
-      // the library runner, script steps through the script runtime, in
-      // order (and around again when the route repeats). The runner itself
-      // has no script step, so a mixed route cannot be one runner.
+      // A route with script or transparency steps runs as segments: movement chunks through
+      // the library runner, script steps through the script runtime, transparency steps applied
+      // to the route's sprite, in order (and around again when the route repeats). The runner
+      // itself has no such step, so a mixed route cannot be one runner.
       const segments = routeSegments(steps);
-      if (segments.some(segment => segment.script)) {
+      if (segments.some(segment => segment.script || segment.transp !== undefined || segment.addMove || segment.addFace || segment.addJump || segment.addToggle || segment.addSetting || segment.addSwitch || segment.addGraphic || segment.addSound || segment.routeOption || segment.routeThrough || segment.routeImage || segment.routeSwitch || segment.sound)) {
         const generation = this.routeGeneration || 0;
+        const transparentTarget = target === 'self' && this.currentEvent ? `event:${this.currentEvent.id}` : target;
+        const read = operand => Math.trunc(Number(operand.variable !== undefined ? this.gameState.variable(String(operand.variable))
+          : operand.variableVariable !== undefined ? this.gameState.variable(String(this.gameState.variable(String(operand.variableVariable)))) : operand.value) || 0);
+        const directionStep = direction => ({
+          0: { dx: 0, dy: -1 }, 1: { dx: 1, dy: 0 }, 2: { dx: 0, dy: 1 }, 3: { dx: -1, dy: 0 },
+          4: { dx: 1, dy: -1 }, 5: { dx: 1, dy: 1 }, 6: { dx: -1, dy: 1 }, 7: { dx: -1, dy: -1 },
+          8: { random: true }, 9: { toward: true }, 10: { away: true }, 11: { forward: true },
+        })[direction];
+        const facings = ['up', 'right', 'down', 'left', 'right90', 'left90', 'around', 'random', 'random', 'toward', 'away'];
         do {
           for (const segment of segments) {
             if ((this.routeGeneration || 0) !== generation) return;
             if (segment.script) await this.runScript(segment.script, { game: this.gameState });
+            else if (segment.transp !== undefined) this.setTransparent({ target: transparentTarget, value: segment.transp });
+            else if (segment.addMove) {
+              const direction = read(segment.addMove.direction), count = read(segment.addMove.count), step = directionStep(direction);
+              if (!step || count < 0 || count > 256) { console.warn('MWGP AddMoveRoute has an invalid direction or count', segment.addMove); await new Promise(resolve => requestAnimationFrame(resolve)); continue; }
+              await this.runRouteSegment(target, Array.from({ length: count }, () => step), { ...options, segmented: true });
+            }
+            else if (segment.addFace) {
+              const turn = facings[read(segment.addFace)];
+              if (!turn) { console.warn('MWGP AddMoveRoute has an invalid facing', segment.addFace); await new Promise(resolve => requestAnimationFrame(resolve)); continue; }
+              await this.runRouteSegment(target, [{ turn }], { ...options, segmented: true });
+            }
+            else if (segment.addJump) await this.runRouteSegment(target, [{ jump: { dx: read(segment.addJump.dx), dy: read(segment.addJump.dy) } }], { ...options, segmented: true });
+            else if (segment.addToggle) {
+              const type = read(segment.addToggle.type), enabled = read(segment.addToggle.value) !== 0;
+              if (type === 1) this.setRouteOption({ target, option: 'directionFix', value: enabled });
+              else if (type === 2) this.setRouteThrough({ target, value: enabled });
+              else if (type === 3) this.setRouteOption({ target, option: 'walkAnimation', value: !enabled });
+              else console.warn('MWGP AddMoveRoute has an unsupported toggle', segment.addToggle);
+            }
+            else if (segment.addSetting) {
+              const type = read(segment.addSetting.type), value = read(segment.addSetting.value);
+              if (type === 0) this.setRouteOption({ target, option: 'speed', value: Math.max(1, Math.min(6, value + 4)) });
+              else if (type === 1) this.setRouteOption({ target, option: 'frequency', value: Math.max(1, Math.min(8, value)) });
+              else if (type === 2) this.setTransparent({ target, value: value !== 0 });
+              else console.warn('MWGP AddMoveRoute has an unsupported setting', segment.addSetting);
+            }
+            else if (segment.addSwitch) this.gameState.setSwitch(String(read(segment.addSwitch.id)), read(segment.addSwitch.value) !== 0);
+            else if (segment.addGraphic) {
+              const graphic = segment.addGraphic;
+              const name = graphic.name?.variable !== undefined ? String(this.rpgExtra.strings?.[Math.trunc(Number(this.gameState.variable(String(graphic.name.variable))))] || '') : graphic.name?.value;
+              const index = read(graphic.index);
+              if (!name) console.warn('MWGP AddMoveRoute graphic name is empty', graphic);
+              else this.setRouteImage({ target, image: { name, index, direction: 2, pattern: 1 } });
+            }
+            else if (segment.addSound) {
+              const sound = segment.addSound;
+              const name = sound.name?.variable !== undefined ? String(this.rpgExtra.strings?.[Math.trunc(Number(this.gameState.variable(String(sound.name.variable))))] || '') : sound.name?.value;
+              if (name) this.playSound({ name, volume: read(sound.volume), pitch: read(sound.pitch), pan: read(sound.pan) });
+              else console.warn('MWGP AddMoveRoute sound name is empty', sound);
+            }
+            else if (segment.routeOption) this.setRouteOption(segment.routeOption);
+            else if (segment.routeThrough) this.setRouteThrough(segment.routeThrough);
+            else if (segment.routeImage) this.setRouteImage(segment.routeImage);
+            else if (segment.routeSwitch) this.gameState.setSwitch(String(segment.routeSwitch.id), segment.routeSwitch.value === true);
+            else if (segment.sound) this.playSound(segment.sound);
             else await this.runRouteSegment(target, segment.steps, { ...options, segmented: true });
+            // These route effects are synchronous, but RPG Maker consumes route
+            // commands over map updates. Yield so repeated effect-only routes do
+            // not spin forever in one JavaScript task.
+            if (!segment.steps) await new Promise(resolve => requestAnimationFrame(resolve));
           }
         } while (options.repeat === true);
         return;
@@ -1963,7 +2842,14 @@ export async function startMwgPlayer(canvas, project) {
       const event = eventId ? (mapEntry?.mwgEvents || []).find(candidate => String(candidate.id) === eventId) : null;
       if (!isPlayer && !event) { console.warn(`MWGP movement route target "${target}" is not on this map; skipping`); return Promise.resolve(); }
       // A route step aiming at "the player" (toward/away) is meaningless for the player's own route and is dropped.
-      const routeSteps = toRouteSteps(steps, isPlayer ? null : () => ({ x: this.mover.x, y: this.mover.y }));
+      // On looping maps, give MoveRouteRunner the nearest periodic copy of the player so its directional choice
+      // crosses the seam in the short direction just like Game_Character.deltaXFrom/deltaYFrom.
+      const routeSteps = toRouteSteps(steps, isPlayer ? null : () => {
+        let x = this.mover.x, y = this.mover.y;
+        if (loopX) { if (x - mover.x > map.width / 2) x -= map.width; else if (mover.x - x > map.width / 2) x += map.width; }
+        if (loopY) { if (y - mover.y > map.height / 2) y -= map.height; else if (mover.y - y > map.height / 2) y += map.height; }
+        return { x, y };
+      });
       if (!routeSteps.length) return Promise.resolve();
       const key = String(target);
       const mover = isPlayer ? this.mover : this.eventMover(event);
@@ -2032,7 +2918,7 @@ export async function startMwgPlayer(canvas, project) {
             // A route made only of turns takes no time: looping it would spin, so the first fixed direction is applied once.
             if (steps.every(step => step.turn)) {
               const facing = steps.map(step => step.turn).find(direction => DIRECTION_STEPS[direction]);
-              if (facing && !movement.directionFix) { event.facing = facing; moved = true; }
+              if (facing && !(this.routeOptions.get(key)?.directionFix ?? movement.directionFix)) { event.facing = facing; moved = true; }
             } else this.startMoveRoute({ ...movement.route, target: key });
           }
           continue;
@@ -2044,14 +2930,22 @@ export async function startMwgPlayer(canvas, project) {
         const speed = Number(options.speed ?? movement.speed ?? DEFAULT_SPEED), frequency = Number(options.frequency ?? movement.frequency ?? DEFAULT_FREQUENCY);
         const page = mwg.Rpg.activePage(event, this.gameState);
         const rm2k = movement.rules === 'rm2k';
-        const inSight = Math.abs(event.x - position.x) <= 12 && Math.abs(event.y - position.y) <= 9;
+        const mapGeometry = { width: map.width, height: map.height, loopX, loopY };
+        const wrappedDistance = (a, b, size, loops) => {
+          let distance = Math.abs(a - b);
+          if (loops && size > 0) distance = Math.min(distance, size - distance);
+          return distance;
+        };
+        const inSight = wrappedDistance(event.x, position.x, map.width, loopX) <= 12
+          && wrappedDistance(event.y, position.y, map.height, loopY) <= 9;
         const directions = rm2k
-          ? chooseRm2kDirections({ type: movement.type, event, player: position, facing: event.facing || 'down', inSight })
-          : chooseDirections({ type: movement.type, event, player: position, facing: event.facing || 'down' });
+          ? chooseRm2kDirections({ type: movement.type, event, player: position, facing: event.facing || 'down', inSight, map: mapGeometry })
+          : chooseDirections({ type: movement.type, event, player: position, facing: event.facing || 'down', map: mapGeometry });
         const step = directions.map(direction => [direction, ...DIRECTION_STEPS[direction]]).find(([, dx, dy]) => this.eventCanStepTo(event, page, dx, dy));
         if (!step) { this.selfMovement.set(event.id, directions.length ? 0.05 : Math.max(0.05, (rm2k ? rm2kStopFrames(frequency) : stopFrames(frequency)) / 60)); continue; }
         const [direction, dx, dy] = step;
-        event.x += dx; event.y += dy; if (!movement.directionFix) event.facing = this.tileFlagAt(event.x, event.y, TILE_FLAG_LADDER, [0, 1, 2, 3]) ? 'up' : direction; moved = true; this.eventWalkUntil ||= new Map(); this.eventWalkUntil.set(event.id, performance.now() / 1000 + (rm2k ? rm2kMoveFrames(speed) : moveFrames(speed)) / 60); this.checkEventTouch(event);
+        const [wx, wy] = wrapCell(event.x + dx, event.y + dy);
+        event.x = wx; event.y = wy; if (!(this.routeOptions.get(key)?.directionFix ?? movement.directionFix)) event.facing = this.tileFlagAt(event.x, event.y, TILE_FLAG_LADDER, [0, 1, 2, 3]) ? 'up' : direction; moved = true; this.eventWalkUntil ||= new Map(); this.eventWalkUntil.set(event.id, performance.now() / 1000 + (rm2k ? rm2kMoveFrames(speed) : moveFrames(speed)) / 60); this.checkEventTouch(event);
         this.selfMovement.set(event.id, rm2k ? rm2kInterval(speed, frequency, { random: movement.type === 1 }) : moveInterval(speed, frequency));
       }
       if (moved) this.refreshEventSprites();
@@ -2088,7 +2982,7 @@ export async function startMwgPlayer(canvas, project) {
     // Whether an autonomous step of this event fits: inside the map, passable (unless the page is Through), clear of the
     // player and of other solid events.
     eventCanStepTo(event, page, dx, dy) {
-      const x = event.x + dx, y = event.y + dy;
+      const [x, y] = wrapCell(event.x + dx, event.y + dy);
       if (x < 0 || y < 0 || x >= map.width || y >= map.height) return false;
       if (page?.through === true) return true;
       if (x === position.x && y === position.y && (page?.priorityType ?? 1) === 1) return false;
@@ -2112,7 +3006,8 @@ export async function startMwgPlayer(canvas, project) {
         } else {
           mover.update(dt);
           const changed = event.x !== mover.x || event.y !== mover.y || (!fixed && event.facing !== mover.facing);
-          event.x = mover.x; event.y = mover.y;
+          const [wx, wy] = wrapCell(mover.x, mover.y);
+          event.x = wx; event.y = wy;
           if (!fixed) event.facing = mover.facing;
           if (changed) { this.eventWalkUntil ||= new Map(); this.eventWalkUntil.set(event.id, performance.now() / 1000 + 0.3); this.refreshEventSprites(); this.checkEventTouch(event); }
         }
@@ -2153,99 +3048,128 @@ export async function startMwgPlayer(canvas, project) {
         this.windows.push(box);
       });
     }
+    // Pictures live in mwg's PictureLayer, addressed by name; the name is the RPG Maker picture id.
+    // MV/MZ draw pictures in id order (Spriteset_Base creates a Sprite_Picture for every slot up to
+    // maxPictures), so the layer's zIndex is the id there; XP and 2000/2003 draw them in show order,
+    // which is the layer's insertion order. `Picture` carries the real RGSS/MV tone (a per-channel
+    // offset plus a gray desaturation, applied as a colour matrix) instead of a multiply wash, and
+    // registers the XP `subtract` blend mode on first use.
+    picture(id) { return this.pictures.get(String(id)); }
+    pictureBlendMode(value) {
+      // Game_Picture.blendMode is 0 normal / 1 additive / 2 multiply / 3 screen; XP, VX, Ace and
+      // 2000/2003 instead use the RGSS blend types 0 normal / 1 addition / 2 subtraction.
+      return ((isRgssAssets || is2k3 ? PICTURE_BLEND_MODES_RGSS : PICTURE_BLEND_MODES)[Number(value) || 0]) || 'normal';
+    }
+    pictureOptions(options) {
+      // MV/MZ stack by picture id; the RGSS engines keep the order pictures were shown in, so the
+      // zIndex is left undefined there (Picture.moveTo applies it only when it is set).
+      return isRgssAssets || is2k3 ? { ...options, zIndex: undefined } : options;
+    }
     showPicture(picture) {
       const texture = pictureTextures.get(picture.name);
       if (!texture) return;
-      this.pictureSprites.get(picture.id)?.destroy();
-      // A fresh Show Picture resets all state, including any running tween.
+      // A fresh Show Picture resets every piece of state, including the tone and the rotation speed.
       this.cancelPictureTween(picture.id);
-      const sprite = new mwg.TintedSprite({ texture });
-      sprite.anchor?.set(picture.origin === 1 ? 0.5 : 0);
-      sprite.x = picture.x; sprite.y = picture.y;
-      sprite.scale.set(picture.scaleX / 100, picture.scaleY / 100);
-      sprite.alpha = picture.opacity / 255;
-      sprite.blendMode = PICTURE_BLEND_MODES[picture.blendMode || 0] || 'normal';   // Game_Picture.blendMode: 0 normal, 1 additive, 2 multiply, 3 screen
-      this.pictureLayer.addChild(sprite);
-      this.pictureSprites.set(picture.id, sprite);
+      const origin = picture.origin === 1 ? 0.5 : 0;
+      const sprite = this.pictures.show(String(picture.id), this.pictureOptions({
+        texture, x: picture.x, y: picture.y, originX: origin, originY: origin,
+        scaleX: picture.scaleX / 100, scaleY: picture.scaleY / 100,
+        alpha: picture.opacity / 255, rotation: 0,
+        blendMode: this.pictureBlendMode(picture.blendMode),
+        zIndex: Number(picture.id),
+      }));
+      sprite.setTone(null);
+      sprite.pictureRotateSpeed = 0;
+      sprite.mwgpCanvas = null;   // a Maniac Edit Picture starts again from the fresh art
     }
     erasePicture(id) {
       this.cancelPictureTween(id);
-      const sprite = this.pictureSprites.get(id);
-      if (!sprite) return;
-      sprite.destroy();
-      this.pictureSprites.delete(id);
+      this.pictures.erase(String(id));
     }
-    cancelPictureTween(id) {
+    cancelPictureTween(id, slot = null) {
       // A replaced tween must release its waiter: MV lets the new command take
-      // over, it never leaves the old wait hanging.
-      const tween = this.pictureTweens.get(id);
-      if (tween) { this.pictureTweens.delete(id); tween.resolve?.(); }
+      // over, it never leaves the old wait hanging. One slot per animated property group, like
+      // Game_Picture's own targets: a Move Picture never undoes the tone a Tint Picture is easing.
+      const slots = this.pictureTweens.get(id);
+      if (!slots) return;
+      for (const key of slot ? [slot] : ['move', 'tone']) {
+        const tween = slots[key];
+        if (!tween) continue;
+        delete slots[key];
+        tween.resolve?.();
+      }
+      if (!slots.move && !slots.tone) this.pictureTweens.delete(id);
     }
+    startPictureTween(id, slot, from, to, duration, resolve) {
+      this.cancelPictureTween(id, slot);
+      const slots = this.pictureTweens.get(id) || {};
+      this.pictureTweens.set(id, slots);
+      slots[slot] = { from, to, duration, elapsed: 0, resolve };
+    }
+    // The state a picture tween interpolates: placement, scale, opacity and the tone, which the
+    // layer applies per picture. `tone` is the MV [red, green, blue, gray] quadruple.
     pictureVisual(sprite) {
+      const tone = sprite?.tone || {};
       return {
-        x: sprite.x, y: sprite.y,
-        scaleX: sprite.scale.x * 100, scaleY: sprite.scale.y * 100,
-        opacity: sprite.alpha * 255, tint: sprite.tint ?? 0xffffff
+        x: sprite?.x ?? 0, y: sprite?.y ?? 0,
+        scaleX: (sprite?.scale?.x ?? 1) * 100, scaleY: (sprite?.scale?.y ?? 1) * 100,
+        opacity: (sprite?.alpha ?? 1) * 255,
+        tone: [tone.red || 0, tone.green || 0, tone.blue || 0, tone.gray || 0],
       };
     }
     applyPictureVisual(sprite, visual) {
       sprite.x = visual.x; sprite.y = visual.y;
       sprite.scale.set(visual.scaleX / 100, visual.scaleY / 100);
       sprite.alpha = visual.opacity / 255;
-      sprite.tint = visual.tint;
+      const [red, green, blue, gray] = visual.tone;
+      sprite.setTone(red || green || blue || gray ? { red, green, blue, gray } : null);
     }
     movePicture(command) {
-      const sprite = this.pictureSprites.get(command.id);
-      if (sprite && command.blendMode !== undefined) sprite.blendMode = PICTURE_BLEND_MODES[command.blendMode] || 'normal';
-      const target = {
-        ...this.pictureVisual(sprite || { x: 0, y: 0, scale: { x: 1, y: 1 }, alpha: 1, tint: 0xffffff }),
-        x: command.x, y: command.y, scaleX: command.scaleX, scaleY: command.scaleY, opacity: command.opacity
-      };
+      const sprite = this.picture(command.id);
+      if (sprite && command.blendMode !== undefined) sprite.setBlendMode(this.pictureBlendMode(command.blendMode));
+      const target = { x: command.x, y: command.y, scaleX: command.scaleX, scaleY: command.scaleY, opacity: command.opacity };
       // MV still blocks the full duration on wait even when the picture is gone.
       if (!sprite || !(command.duration > 0)) {
-        if (sprite) this.applyPictureVisual(sprite, target);
+        if (sprite) this.applyPictureVisual(sprite, { ...this.pictureVisual(sprite), ...target });
         return command.wait ? new Promise(resolve => setTimeout(resolve, Math.max(0, command.duration) * 1000)) : Promise.resolve();
       }
       return new Promise(resolve => {
-        this.cancelPictureTween(command.id);
-        this.pictureTweens.set(command.id, { from: this.pictureVisual(sprite), to: target, duration: command.duration, elapsed: 0, resolve: command.wait ? resolve : null });
+        this.startPictureTween(command.id, 'move', this.pictureVisual(sprite), target, command.duration, command.wait ? resolve : null);
         if (!command.wait) resolve();
       });
     }
     tintPicture(command) {
-      const sprite = this.pictureSprites.get(command.id);
-      const [r = 0, g = 0, b = 0, gray = 0] = command.tone || [];
-      const target = {
-        ...this.pictureVisual(sprite || { x: 0, y: 0, scale: { x: 1, y: 1 }, alpha: 1, tint: 0xffffff }),
-        tint: !r && !g && !b && !gray ? 0xffffff : pictureToneColor(command.tone)
-      };
+      const sprite = this.picture(command.id);
+      const target = { tone: (command.tone || [0, 0, 0, 0]).map(value => Number(value) || 0) };
       if (!sprite || !(command.duration > 0)) {
-        if (sprite) this.applyPictureVisual(sprite, target);
+        if (sprite) this.applyPictureVisual(sprite, { ...this.pictureVisual(sprite), tone: target.tone });
         return command.wait ? new Promise(resolve => setTimeout(resolve, Math.max(0, command.duration) * 1000)) : Promise.resolve();
       }
       return new Promise(resolve => {
-        this.cancelPictureTween(command.id);
-        this.pictureTweens.set(command.id, { from: this.pictureVisual(sprite), to: target, duration: command.duration, elapsed: 0, resolve: command.wait ? resolve : null });
+        this.startPictureTween(command.id, 'tone', this.pictureVisual(sprite), target, command.duration, command.wait ? resolve : null);
         if (!command.wait) resolve();
       });
     }
     updatePictures(dt) {
-      for (const sprite of this.pictureSprites.values()) if (sprite.pictureRotateSpeed) sprite.rotation += sprite.pictureRotateSpeed * dt;
-      for (const [id, tween] of this.pictureTweens) {
-        tween.elapsed += dt;
-        const t = tween.duration > 0 ? Math.min(1, tween.elapsed / tween.duration) : 1;
-        const sprite = this.pictureSprites.get(id);
-        if (sprite) {
-          const mix = (from, to) => from + (to - from) * t;
-          const visual = { ...tween.to };
-          for (const key of ['x', 'y', 'scaleX', 'scaleY', 'opacity']) visual[key] = mix(tween.from[key], tween.to[key]);
-          if (tween.from.tint !== tween.to.tint) {
-            const channel = shift => Math.round(mix((tween.from.tint >> shift) & 0xff, (tween.to.tint >> shift) & 0xff));
-            visual.tint = (channel(16) << 16) | (channel(8) << 8) | channel(0);
+      for (const sprite of this.pictures.container.children) if (sprite.pictureRotateSpeed) sprite.rotation += sprite.pictureRotateSpeed * dt;
+      for (const [id, slots] of this.pictureTweens) {
+        const sprite = this.picture(id);
+        for (const key of ['move', 'tone']) {
+          const tween = slots[key];
+          if (!tween) continue;
+          tween.elapsed += dt;
+          const t = tween.duration > 0 ? Math.min(1, tween.elapsed / tween.duration) : 1;
+          if (sprite) {
+            // Start from the live picture state so the two slots never undo each other.
+            const visual = this.pictureVisual(sprite);
+            const mix = (from, to) => from + (to - from) * t;
+            if (key === 'move') for (const field of ['x', 'y', 'scaleX', 'scaleY', 'opacity']) visual[field] = mix(tween.from[field], tween.to[field]);
+            else visual.tone = tween.to.tone.map((to, index) => Math.round(mix(tween.from.tone[index], to)));
+            this.applyPictureVisual(sprite, visual);
           }
-          this.applyPictureVisual(sprite, visual);
+          if (t >= 1) { delete slots[key]; tween.resolve?.(); }
         }
-        if (t >= 1) { this.pictureTweens.delete(id); tween.resolve?.(); }
+        if (!slots.move && !slots.tone) this.pictureTweens.delete(id);
       }
     }
     installParallax(spec, url) {
@@ -2273,31 +3197,7 @@ export async function startMwgPlayer(canvas, project) {
       const scrollTX = (this.camera ? -(this.world?.x || 0) : -(this.tileMap?.x || 0)) / tileSize;
       const scrollTY = (this.camera ? -(this.world?.y || 0) : -(this.tileMap?.y || 0)) / tileSize;
       const zero = state.name.startsWith('!');
-      this.parallax.tilePosition = { x: foregroundOrigin(state.loopX, zero, scrollTX, state.driftX, tileSize), y: foregroundOrigin(state.loopY, zero, scrollTY, state.driftY, tileSize) };
-    }
-    // Foreground.js per-frame update; the pick and the origin math live in the
-    // pure selectForegroundLayer/foregroundOrigin below so tests can pin them.
-    // Map scroll in px is the negated world offset; shake/pan ride along,
-    // invisibly for mist.
-    updateForeground(dt) {
-      const a = mapSettings.foreground || null, b = mapSettings.foregroundB || null;
-      const show = (sprite, on) => { if (sprite) sprite.visible = !!on; };
-      const isOn = id => !id || this.gameState.switch(String(id));
-      const active = selectForegroundLayer(a, b, isOn);
-      show(this.foregroundA, active === 'a');
-      show(this.foregroundB, active === 'b');
-      const settings = active === 'a' ? a : active === 'b' ? b : null;
-      const sprite = active === 'a' ? this.foregroundA : active === 'b' ? this.foregroundB : null;
-      if (!settings || !sprite) return;
-      const drift = this.foregroundDrift;
-      if (settings.loopX) drift[`${active}x`] += settings.sx * 0.625 * dt;
-      if (settings.loopY) drift[`${active}y`] += settings.sy * 0.625 * dt;
-      const scrollTX = (this.camera ? -(this.world?.x || 0) : -(this.tileMap?.x || 0)) / tileSize;
-      const scrollTY = (this.camera ? -(this.world?.y || 0) : -(this.tileMap?.y || 0)) / tileSize;
-      sprite.tilePosition = {
-        x: foregroundOrigin(settings.loopX, settings.zero, scrollTX, drift[`${active}x`], tileSize),
-        y: foregroundOrigin(settings.loopY, settings.zero, scrollTY, drift[`${active}y`], tileSize)
-      };
+      this.parallax.tilePosition = { x: tileOrigin(state.loopX, zero, scrollTX, state.driftX, tileSize), y: tileOrigin(state.loopY, zero, scrollTY, state.driftY, tileSize) };
     }
     // ---- audio (BGM/BGS/ME/SE): thin wrappers over the AudioManager -------------------
     applyMapAudio() {
@@ -2363,6 +3263,7 @@ export async function startMwgPlayer(canvas, project) {
       if (!(database.actors && database.classes && database.items && database.skills)) return this.openSimpleMenu();
       if (this.menuOpen) return undefined;
       this.menuOpen = true;
+      const menuCommonEvents = [];
       try {
         if (!this.rpgExtra.party?.length) { const fallbackActor = findPlayerActor(project); if (fallbackActor) this.rpgExtra.party = [fallbackActor]; }
         const party = [...(this.rpgExtra.party || [])];
@@ -2374,6 +3275,7 @@ export async function startMwgPlayer(canvas, project) {
           variable: key => this.gameState.variable(String(key)),
           hooks: {
             listOrder: (className, entries) => this.rgss?.listHook?.(className, entries),
+            commonEvent: eventId => menuCommonEvents.push(Number(eventId)),
             maxBattleMembers: this.maxBattleMembers(),
             formation: this.rpgExtra.system?.formationAccess === false ? null : { get: () => this.rpgExtra.formation || 'default', set: name => { this.rpgExtra.formation = name; } },
             save: this.rpgExtra.system?.saveAccess === false ? null : async () => { const slot = await this.pickSlot(present, { forSave: true }); if (slot) this.saveGame(slot); return Boolean(slot); },
@@ -2384,6 +3286,7 @@ export async function startMwgPlayer(canvas, project) {
         });
         this.rpgExtra.party = party;   // the Formation screen reorders it in place
       } finally { this.menuOpen = false; this.confirmLock = true; this.confirmLockUntil = performance.now() + 180; }
+      for (const eventId of menuCommonEvents) await this.runCommonEvent(eventId);
       return 'close';
     }
     // ConfigManager-style options that persist across sessions (localStorage), shared with the title screen.
@@ -2448,8 +3351,94 @@ export async function startMwgPlayer(canvas, project) {
       const duration = tilesPerSecond > 0 ? distance / tilesPerSecond : 0;
       const to = { x: this.cameraPan.x + vector[0] * distance * tileSize, y: this.cameraPan.y + vector[1] * distance * tileSize };
       if (!(duration > 0) || !distance) { this.cameraPan = to; this.panTween = null; this.updateCamera(); return Promise.resolve(); }
-      this.panTween = { from: { ...this.cameraPan }, to, elapsed: 0, duration };
-      return Promise.resolve();
+      return this.startPanTween(to, duration, command.wait === true);
+    }
+    // A camera move: resolves when it ends if the command waits (Scroll Map with its wait flag, Pan Screen "wait until done").
+    startPanTween(to, duration, wait) {
+      this.panTween?.resolve?.();
+      const tween = { from: { ...this.cameraPan }, to, elapsed: 0, duration };
+      this.panTween = tween;
+      return wait ? new Promise(resolve => { tween.resolve = resolve; }) : Promise.resolve();
+    }
+    // A called common event whose list has labels: its passages run as a story of their own inside the calling event.
+    runInlineStory(story) {
+      return this.runNestedPage({ story }, this.currentEvent);
+    }
+    // 2000/2003 Flash Sprite: a coloured, additive copy of the character's sprite that fades out over the duration (colour and
+    // strength run 0-31).
+    flashSprite(spec, state) {
+      const resolve = operand => {
+        if (!operand || typeof operand !== 'object') return operand;
+        let id = Number(operand.variable !== undefined ? state?.game?.variable?.(String(operand.variable)) ?? 0
+          : operand.switch !== undefined ? operand.indirect
+            ? state?.game?.variable?.(String(operand.switch)) ?? 0
+            : operand.switch : operand.value ?? 0);
+        if (operand.variable !== undefined && operand.indirect) id = Number(state?.game?.variable?.(String(id)) ?? 0);
+        if (operand.switch !== undefined) return state?.game?.switch?.(String(id)) ? 1 : 0;
+        return id;
+      };
+      let { target, color, power, duration, wait } = spec;
+      target = resolve(target);
+      color = (color || []).map(resolve);
+      power = resolve(power);
+      if (typeof target === 'number') target = target === 10001 ? 'player'
+        : target === 10002 ? 'vehicle:boat' : target === 10003 ? 'vehicle:ship'
+          : target === 10004 ? 'vehicle:airship'
+            : target === 10005 || target === 0 ? String(this.currentEvent?.id ?? 'player') : String(target);
+      const source = target === 'player' ? this.player
+        : String(target).startsWith('vehicle:')
+          ? this.vehicleSprites?.find(entry => entry.name === String(target).slice('vehicle:'.length))?.sprite
+          : (this.eventSprites || []).find(entry => String(entry.event.id) === String(target))?.sprite;
+      if (!source?.texture || !(duration > 0)) return Promise.resolve();
+      const to255 = value => Math.min(255, Math.round(value * 255 / 31));
+      const overlay = new mwg.TintedSprite({ texture: source.texture });
+      overlay.width = source.width; overlay.height = source.height; overlay.x = source.x; overlay.y = source.y;
+      overlay.anchor?.set(source.anchor?.x ?? 0, source.anchor?.y ?? 0);
+      overlay.tint = (to255(color[0]) << 16) | (to255(color[1]) << 8) | to255(color[2]);
+      overlay.blendMode = 'add';
+      overlay.zIndex = (source.zIndex || 0) + 1;
+      const strength = Math.min(1, power / 31);
+      overlay.alpha = strength;
+      this.world.addChild(overlay);
+      this.spriteFlashes ||= [];
+      return new Promise(resolve => {
+        this.spriteFlashes.push({ overlay, source, strength, duration, elapsed: 0, resolve });
+        if (!wait) resolve();
+      });
+    }
+    updateSpriteFlashes(dt) {
+      for (let index = (this.spriteFlashes?.length || 0) - 1; index >= 0; index--) {
+        const flash = this.spriteFlashes[index];
+        flash.elapsed += dt;
+        flash.overlay.x = flash.source.x; flash.overlay.y = flash.source.y;
+        flash.overlay.alpha = flash.strength * Math.max(0, 1 - flash.elapsed / flash.duration);
+        if (flash.elapsed >= flash.duration) {
+          flash.overlay.removeFromParent?.(); flash.overlay.destroy?.();
+          this.spriteFlashes.splice(index, 1);
+          flash.resolve();
+        }
+      }
+    }
+    // 2000/2003 Pan Screen: Lock freezes the camera where it is while the hero walks on, Unlock lets it follow again, and Return
+    // brings the camera back onto the hero (unlocking it) at the given speed.
+    setCameraLock(locked) {
+      if (locked) {
+        if (!this.cameraLock) this.cameraLock = { x: ((this.mover?.x ?? position.x) + 0.5) * tileSize - this.cameraPan.x, y: ((this.mover?.y ?? position.y) + 0.5) * tileSize - this.cameraPan.y };
+        return;
+      }
+      if (this.cameraLock) {
+        // The offset that keeps the camera where it is while following the hero again.
+        this.cameraPan = { x: ((this.mover?.x ?? position.x) + 0.5) * tileSize - this.cameraLock.x, y: ((this.mover?.y ?? position.y) + 0.5) * tileSize - this.cameraLock.y };
+        this.cameraLock = null;
+      }
+      this.updateCamera();
+    }
+    resetPan({ speed, wait }) {
+      this.setCameraLock(false);
+      const distance = Math.max(Math.abs(this.cameraPan.x), Math.abs(this.cameraPan.y)) / tileSize;
+      const duration = distance / (Math.pow(2, Number(speed ?? 4)) * 60 / 256);
+      if (!(duration > 0)) { this.cameraPan = { x: 0, y: 0 }; this.updateCamera(); return Promise.resolve(); }
+      return this.startPanTween({ x: 0, y: 0 }, duration, wait === true);
     }
     relocate(state, command) {
       const target = command.relocate;
@@ -2468,6 +3457,597 @@ export async function startMwgPlayer(canvas, project) {
       }
       if (!event) { console.warn(`MWGP relocate target event "${target.target}" is not on this map; skipping`); return; }
       event.x = x; event.y = y;
+      this.updateCamera();
+    }
+    // EasyRPG Clone Map Event: copies an event of this map onto a cell under a new id (an event already holding that id is
+    // replaced). A source on another map is not read. The copy's pages keep the source's own-switch conditions, so they
+    // answer the source event's self switches.
+    cloneMapEvent(state, spec) {
+      const read = operand => Math.trunc(Number(operand.variable !== undefined ? state.game.variable(operand.variable) : operand.value) || 0);
+      const mapId = read(spec.map), sourceId = read(spec.source), targetId = read(spec.target);
+      if (mapId !== 0 && mapId !== Number(mapEntry?.id)) { this.unsupportedCommand('cloneMapEvent', { map: mapId }); return; }
+      const events = mapEntry?.mwgEvents || [];
+      const source = events.find(event => Number(event.id) === sourceId);
+      if (!source || !(targetId > 0)) { console.warn(`MWGP cloneMapEvent: event ${sourceId} is not on this map or the new id ${targetId} is invalid; skipping`); return; }
+      const copy = JSON.parse(JSON.stringify(source));
+      copy.id = typeof source.id === 'string' ? String(targetId) : targetId;
+      copy.x = read(spec.x); copy.y = read(spec.y);
+      if (spec.name) copy.name = spec.name;
+      const existing = events.findIndex(event => Number(event.id) === targetId);
+      if (existing >= 0) {
+        const index = (this.eventSprites || []).findIndex(item => item.event === events[existing]);
+        if (index >= 0) { const [item] = this.eventSprites.splice(index, 1); for (const copy of item.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } item.sprite.removeFromParent?.(); item.sprite.destroy?.(); }
+        events.splice(existing, 1);
+      }
+      this.erasedEvents.delete(copy.id);
+      events.push(copy);
+      this.refreshEventSprites();
+    }
+    // EasyRPG Pathfinder: finds a route for an event to a cell (breadth first over the cells the event may enter, other
+    // events blocking unless ignored, at most `searchMax` cells examined) and walks it, up to `lengthMax` steps; the command
+    // waits for the walk when asked to. No route found: the event stays where it is.
+    async pathfind(state, spec) {
+      const read = operand => Math.trunc(Number(operand.variable !== undefined ? state.game.variable(operand.variable) : operand.value) || 0);
+      let id = read(spec.event);
+      if (id === 0 || id === 10005) id = Number(this.currentEvent?.id);
+      const event = (mapEntry?.mwgEvents || []).find(candidate => Number(candidate.id) === id);
+      if (!event) { console.warn(`MWGP pathfind: no event ${id} on this map; skipping`); return; }
+      const key = `event:${event.id}`;
+      if ([...this.activeRoutes].some(route => route.key === key)) { if (spec.skipWhileMoving) return; if (spec.wait) await this.waitForMovement(state, { target: key }); }
+      const [toX, toY] = [read(spec.x), read(spec.y)];
+      const ignored = new Set([Number(event.id), ...(spec.ignore || []).map(Number)]);
+      const blockedByEvent = (x, y) => (mapEntry?.mwgEvents || []).some(other => !ignored.has(Number(other.id)) && other.x === x && other.y === y && !this.erasedEvents.has(other.id) && (mwg.Rpg.activePage(other, this.gameState)?.priorityType ?? 1) === 1 && mwg.Rpg.activePage(other, this.gameState)?.through !== true);
+      const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0], ...(spec.diagonal ? [[1, -1], [1, 1], [-1, 1], [-1, -1]] : [])];
+      const open = (x, y, dx, dy) => x >= 0 && y >= 0 && x < map.width && y < map.height && this.tilesAllowStep(x, y, dx, dy) && !blockedByEvent(x, y);
+      const previous = new Map([[event.y * map.width + event.x, null]]);
+      const queue = [[event.x, event.y]];
+      let found = event.x === toX && event.y === toY, examined = 0;
+      for (let head = 0; head < queue.length && !found && (!spec.searchMax || examined < spec.searchMax); head++, examined++) {
+        const [x, y] = queue[head];
+        for (const [dx, dy] of dirs) {
+          const nx = x + dx, ny = y + dy;
+          if (previous.has(ny * map.width + nx) || !open(nx, ny, dx, dy)) continue;
+          if (dx && dy && !(open(x + dx, y, dx, 0) || open(x, y + dy, 0, dy))) continue; // a diagonal needs one open side
+          previous.set(ny * map.width + nx, [x, y]);
+          if (nx === toX && ny === toY) { found = true; break; }
+          queue.push([nx, ny]);
+        }
+      }
+      if (!found) return;
+      const cells = tracePath(previous, map.width, event.x, event.y, toX, toY);
+      const steps = []; let at = [event.x, event.y];
+      for (const cell of cells.slice(0, spec.lengthMax > 0 ? spec.lengthMax : undefined)) { steps.push({ dx: cell[0] - at[0], dy: cell[1] - at[1] }); at = cell; }
+      if (!steps.length) return;
+      const walk = this.runMoveRoute(key, steps);
+      if (spec.wait) await walk;
+    }
+    // Maniac Key Input Proc Ex, one key: stores 1 in the variable while the key named by its Windows virtual-key code is down,
+    // else 0. Codes with no browser key (a mouse button, an unmapped OEM key) read as not pressed.
+    keyState(state, spec) {
+      const vk = Math.trunc(Number(spec.keyVar !== undefined ? state.game.variable(spec.keyVar) : spec.key) || 0);
+      const codes = virtualKeyCodes(vk);
+      state.game.setVariable(spec.variable, codes.some(code => this.rawKeys?.has(code)) ? 1 : 0);
+    }
+    // EasyRPG Animate Variable (2052). Its easing string may name one curve for
+    // the whole transition or a start/end pair separated by `/`.
+    async animateVariable(state, spec) {
+      const read = operand => Number(operand?.variable !== undefined ? state.game.variable(operand.variable) : operand?.value) || 0;
+      const target = Math.trunc(read(spec.target));
+      if (target <= 0) return;
+      const from = read(spec.start), to = read(spec.end);
+      const frames = Math.max(0, Math.min(36000, Math.trunc(read(spec.duration))));
+      const pause = Math.max(0, Math.min(3600, Math.trunc(read(spec.pause))));
+      const startEase = spec.easingStart || 'linear', endEase = spec.easingEnd || startEase;
+      const curve = (name, t) => {
+        const curves = {
+          linear: [.25,.25,.75,.75], ease: [.25,.1,.25,1], easeIn: [.42,0,1,1], easeOut: [0,0,.58,1], easeInOut: [.42,0,.58,1],
+          quadIn: [.55,.085,.68,.53], quadOut: [.25,.46,.45,.94], quadInOut: [.455,.03,.515,.955],
+          cubicIn: [.55,.055,.675,.19], cubicOut: [.215,.61,.355,1], cubicInOut: [.645,.045,.355,1],
+          quartIn: [.895,.03,.685,.22], quartOut: [.165,.84,.44,1], quartInOut: [.77,0,.175,1],
+          quintIn: [.755,.05,.855,.06], quintOut: [.23,1,.32,1], quintInOut: [.86,0,.07,1],
+          sineIn: [.47,0,.745,.715], sineOut: [.39,.575,.565,1], sineInOut: [.445,.05,.55,.95],
+          expoIn: [.95,.05,.795,.035], expoOut: [.19,1,.22,1], expoInOut: [1,0,0,1],
+          circIn: [.6,.04,.98,.335], circOut: [.075,.82,.165,1], circInOut: [.785,.135,.15,.86],
+          backIn: [.6,-.28,.735,.045], backOut: [.175,.885,.32,1.275], backInOut: [.68,-.55,.265,1.55]
+        };
+        name = name.toLowerCase();
+        const match = name.match(/^(elastic|bounce)(in|out|inout)$/);
+        if (match?.[1] === 'bounce') {
+          const out = x => x < 1/2.75 ? 7.5625*x*x : x < 2/2.75 ? 7.5625*(x-=1.5/2.75)*x+.75 : x < 2.5/2.75 ? 7.5625*(x-=2.25/2.75)*x+.9375 : 7.5625*(x-=2.625/2.75)*x+.984375;
+          if (match[2] === 'out') return out(t);
+          if (match[2] === 'in') return 1 - out(1 - t);
+          return t < .5 ? (1 - out(1 - 2*t))/2 : (1 + out(2*t - 1))/2;
+        }
+        if (match?.[1] === 'elastic') {
+          if (t === 0 || t === 1) return t;
+          const phase = (t - .075) * 2 * Math.PI / .3;
+          if (match[2] === 'in') return -(2 ** (10 * (t - 1))) * Math.sin(phase);
+          if (match[2] === 'out') return 2 ** (-10 * t) * Math.sin(phase) + 1;
+          return t < .5 ? -(2 ** (20*t - 10)) * Math.sin((2*t - 1.075) * 2 * Math.PI / .3) / 2 : 2 ** (-20*t + 10) * Math.sin((2*t - 1.075) * 2 * Math.PI / .3) / 2 + 1;
+        }
+        const bezier = name.match(/^bezier\(([^)]+)\)$/);
+        const points = bezier ? bezier[1].split(',').map(Number) : curves[name] || curves.linear;
+        const [x1,y1,x2,y2] = points;
+        const sample = (a, b, u) => 3*(1-u)**2*u*a + 3*(1-u)*u**2*b + u**3;
+        const slope = u => 3*(1-u)**2*x1 + 6*(1-u)*u*(x2-x1) + 3*u*u*(1-x2);
+        let u = t;
+        for (let i = 0; i < 5; i++) {
+          const error = sample(x1, x2, u) - t, dx = slope(u);
+          if (Math.abs(error) < .001 || Math.abs(dx) < .0001) break;
+          u -= error / dx;
+        }
+        return sample(y1, y2, u);
+      };
+      const set = value => state.game.setVariable(String(target), Math.round(value));
+      if (!frames) { set(to); return; }
+      set(from);
+      for (let frame = 1; frame <= frames; frame++) {
+        const t = frame / frames;
+        const amount = t < .5 ? curve(startEase, t * 2) * .5 : .5 + curve(endEase, (t - .5) * 2) * .5;
+        set(from + (to - from) * amount);
+        if (frame < frames) await new Promise(resolve => setTimeout(resolve, Math.max(1, pause) * 1000 / 60));
+      }
+    }
+    // Maniac Get Save Info: the date (YYMMDD) and time (HHMMSS, UTC like the engine's gmtime) a file was saved, its leader's level
+    // and HP, in four variables; zeros for an empty or invalid file. The save's face pictures are not shown.
+    getSaveInfo(state, spec) {
+      const slot = this.slotFromSpec(state, spec);
+      const item = slot >= 1 && slot <= SLOT_COUNT ? this.savedSlots().get(slot) : null;
+      const values = [0, 0, 0, 0];
+      if (item) {
+        const when = new Date(item.meta?.savedAt);
+        if (!Number.isNaN(when.getTime())) {
+          values[0] = (when.getUTCFullYear() % 100) * 10000 + (when.getUTCMonth() + 1) * 100 + when.getUTCDate();
+          values[1] = when.getUTCHours() * 10000 + when.getUTCMinutes() * 100 + when.getUTCSeconds();
+        }
+        const leader = item.meta?.preview?.leader ?? item.meta?.leader;
+        values[2] = Number(leader?.level || 0); values[3] = Number(leader?.hp || 0);
+      }
+      values.forEach((value, index) => state.game.setVariable(spec.vars[index], value));
+    }
+    // EasyRPG Wait For Single Movement: the event waits until the character has no move route running, then stores 1 in the
+    // result variable. The engine's failure limit (cancel a route that keeps bumping) has no counterpart here: a route is
+    // simply waited out.
+    waitForMovement(state, spec) {
+      const raw = spec.targetVar !== undefined ? Number(state.game.variable(spec.targetVar)) : null;
+      const key = raw === null ? (spec.target === 'self' && this.currentEvent ? `event:${this.currentEvent.id}` : spec.target)
+        : raw === 0 || raw === 10001 ? 'player' : raw === 10005 && this.currentEvent ? `event:${this.currentEvent.id}` : `event:${raw}`;
+      const running = () => [...this.activeRoutes].some(route => route.key === key);
+      return new Promise(resolve => {
+        const finish = () => { if (spec.resultVar !== undefined) state.game.setVariable(spec.resultVar, 1); resolve(); };
+        if (!running()) { finish(); return; }
+        const timer = setInterval(() => { if (!running()) { clearInterval(timer); finish(); } }, 33);
+      });
+    }
+    // EasyRPG Trigger Event At: starts the Action page of the event standing on a cell, as if the decision key had been pressed
+    // in front of it (nothing happens on an empty cell or an event whose active page is not an Action page).
+    triggerEventAt(state, spec) {
+      const x = Math.trunc(Number(spec.xVar !== undefined ? state.game.variable(spec.xVar) : spec.x) || 0);
+      const y = Math.trunc(Number(spec.yVar !== undefined ? state.game.variable(spec.yVar) : spec.y) || 0);
+      this.runEventAt(x, y, 'action');
+    }
+    // Maniac Get Game Info, the parts that exist here: map size (width, then height in the next variable) and the map's tileset id.
+    getGameInfo(state, spec) {
+      const first = Number(spec.variable);
+      if (spec.info === 'mapSize') { state.game.setVariable(String(first), map.width); state.game.setVariable(String(first + 1), map.height); }
+      else if (spec.info === 'tileset') state.game.setVariable(String(first), Number(map.tilesetId || 0));
+    }
+    // Maniac Get Picture Info (EasyRPG's CommandManiacGetPictureInfo): writes the picture's position (and size) into four
+    // variables; a missing picture writes zeros. info 0 = current position at the image's natural size, 1 = current position and
+    // scaled size, 2 = where a running move ends. origin 0 keeps the point, 1 turns a centre into a top-left corner, 2 gives
+    // left, top, right, bottom.
+    getPictureInfo(state, spec) {
+      const id = Number(spec.pictureVar !== undefined ? state.game.variable(spec.pictureVar) : spec.picture);
+      const sprite = id > 0 ? this.picture(id) : null;
+      let x = 0, y = 0, width = 0, height = 0;
+      if (sprite) {
+        const tween = this.pictureTweens.get(id)?.move?.to;
+        const natural = { width: sprite.texture?.width ?? sprite.width / Math.abs(sprite.scale.x || 1), height: sprite.texture?.height ?? sprite.height / Math.abs(sprite.scale.y || 1) };
+        const from = spec.info === 2 && tween ? tween : { x: sprite.x, y: sprite.y, scaleX: sprite.scale.x * 100, scaleY: sprite.scale.y * 100 };
+        x = Math.round(from.x); y = Math.round(from.y); width = natural.width; height = natural.height;
+        if (spec.info >= 1) { width = Math.round(width * Math.abs(from.scaleX) / 100); height = Math.round(height * Math.abs(from.scaleY) / 100); }
+        if (spec.origin >= 1) { x -= Math.trunc(width / 2); y -= Math.trunc(height / 2); }
+        if (spec.origin === 2) { width += x; height += y; }
+      }
+      [x, y, width, height].forEach((value, index) => state.game.setVariable(spec.vars[index], value));
+    }
+    // Maniac Change Picture Id: re-keys displayed pictures (move onto an id, swap two ids, slide a block by a distance), a
+    // range at a time, walking from the far end when the ranges overlap like EasyRPG's loop. A picture moved onto an
+    // occupied id replaces it. Ids below 1 are ignored.
+    changePictureId({ op, from, size, arg }) {
+      const target = op === 'slide' ? from + arg : arg;
+      // The layer addresses a picture by name, so a re-key captures the old picture, erases both
+      // ids and shows the captured art, placement, tone, rotation and blend mode under the new one.
+      // A picture moved onto an occupied id replaces it, and re-showing puts it on top, which is
+      // what the old map-plus-container did for a replaced id.
+      const capture = id => {
+        const sprite = this.picture(id);
+        if (!sprite) return null;
+        return {
+          texture: sprite.texture, x: sprite.x, y: sprite.y,
+          originX: sprite.anchor.x, originY: sprite.anchor.y,
+          scaleX: sprite.scale.x, scaleY: sprite.scale.y, alpha: sprite.alpha,
+          rotation: sprite.rotation, blendMode: sprite.blendMode, tone: { ...sprite.tone },
+          canvas: sprite.mwgpCanvas, rotateSpeed: sprite.pictureRotateSpeed,
+        };
+      };
+      const restore = (id, saved) => {
+        if (!saved) return;
+        const { tone, canvas, rotateSpeed, ...options } = saved;
+        const sprite = this.pictures.show(String(id), this.pictureOptions({ ...options, zIndex: Number(id) }));
+        sprite.setTone(tone.red || tone.green || tone.blue || tone.gray ? tone : null);
+        sprite.mwgpCanvas = canvas;
+        sprite.pictureRotateSpeed = rotateSpeed || 0;
+      };
+      const takeOut = id => {
+        // Erase without cancelling the running tween: the old map kept it and re-keyed it.
+        const tween = this.pictureTweens.get(id) || null;
+        this.pictureTweens.delete(id);
+        this.pictures.erase(String(id));
+        return tween;
+      };
+      const move = (a, b) => {
+        if (a < 1 || b < 1 || a === b) return;
+        const saved = capture(a), tween = takeOut(a);
+        takeOut(b);
+        restore(b, saved);
+        if (tween) this.pictureTweens.set(b, tween);
+      };
+      const swap = (a, b) => {
+        if (a < 1 || b < 1 || a === b) return;
+        const first = capture(a), second = capture(b);
+        const tweenA = takeOut(a), tweenB = takeOut(b);
+        restore(a, second); restore(b, first);
+        if (tweenB) this.pictureTweens.set(a, tweenB);
+        if (tweenA) this.pictureTweens.set(b, tweenA);
+      };
+      for (let i = 0; i < Math.max(0, size); i++) {
+        const index = target > from ? size - 1 - i : i;
+        (op === 'swap' ? swap : move)(from + index, target + index);
+      }
+    }
+    // Maniac Save / Load into a numbered file: this player keeps SLOT_COUNT files, so a slot outside 1..SLOT_COUNT is refused
+    // (a save stores 0 in its result variable, a load does nothing); a load of an empty file does nothing too.
+    slotFromSpec(state, spec) { return Math.trunc(Number(spec.slotVar !== undefined ? state.game.variable(spec.slotVar) : spec.slot) || 0); }
+    saveSlot(state, spec) {
+      const slot = this.slotFromSpec(state, spec);
+      let saved = false;
+      if (slot >= 1 && slot <= SLOT_COUNT) { this.saveGame(slot); saved = this.savedSlots().has(slot); }
+      else console.warn(`MWGP Maniac save: slot ${slot} is outside 1..${SLOT_COUNT}`);
+      if (spec.resultVar !== undefined) state.game.setVariable(spec.resultVar, saved ? 1 : 0);
+    }
+    loadSlot(state, spec) {
+      const slot = this.slotFromSpec(state, spec);
+      if (slot >= 1 && slot <= SLOT_COUNT && this.savedSlots().has(slot)) this.loadGame(slot);
+    }
+    // Maniac Get Mouse Position: the pointer's last position over the canvas (0, 0 until it has moved over it).
+    mousePosition(state, spec) {
+      const point = this.pointerPosition || { x: 0, y: 0 };
+      state.game.setVariable(spec.xVar, point.x);
+      state.game.setVariable(spec.yVar, point.y);
+    }
+    // 2000/2003 Tile Substitution: every cell of the layer showing the `from` tile shows `to` instead, for the rest of the visit.
+    // Redrawn through the same tile-to-frame path the map was built with; passability follows the new tile's flags.
+    substituteTile({ layer, from, to }) {
+      const size = map.width * map.height;
+      for (let cell = 0; cell < size; cell++) {
+        if (Number(map.data?.[layer * size + cell]) !== Number(from)) continue;
+        this.paintTile(layer, cell % map.width, Math.floor(cell / map.width), to);
+      }
+    }
+    // One cell of a tile layer: the map data (passability reads it) and both drawn layers.
+    paintTile(layer, x, y, tile) {
+      map.data[layer * map.width * map.height + y * map.width + x] = tile;
+      const above = isAboveTile(tile) && !isNativeAutotile(tile);
+      const frame = isNativeAutotile(tile) ? mwg.EMPTY : tileToFrame(tile, renderSheetEntries, sheets, mwg, isXp, tilesetFlags, frameBase);
+      this.tileMap.setTile(`rpgm-${layer}`, x, y, above ? mwg.EMPTY : frame);
+      this.aboveMap.setTile('rpgm-above-0', x, y, above ? frame : mwg.EMPTY);
+    }
+    // Maniac Control ATB Gauge. This player's battle is turn based, but each battler carries a gauge (0..300000) that orders the actions
+    // of a turn (the fullest acts first, speed breaks ties): the command sets, adds to or subtracts from it, as a value or as a percentage
+    // of the full gauge. No gauge is drawn and nothing fills it during a turn.
+    controlAtbGauge(state, spec) {
+      const actors = this.battleActors, enemies = this.battleEnemies;
+      if (!actors || !enemies) { this.unsupportedCommand('controlAtbGauge', spec); return; }
+      const read = operand => Math.trunc(Number(operand.variable !== undefined ? state.game.variable(operand.variable) : operand.value) || 0);
+      const reference = read(spec.ref), full = 300000;
+      const raw = read(spec.amount), amount = spec.percent ? Math.trunc(raw / 100 * full) : raw;
+      const apply = battler => {
+        if (!battler) { console.warn(`MWGP controlAtbGauge: no battler for target ${spec.target} reference ${reference}; skipping`); return; }
+        const current = Number(battler.atbGauge) || 0;
+        const next = spec.operation === 'set' ? amount : spec.operation === 'add' ? current + amount : current - amount;
+        battler.atbGauge = Math.max(0, Math.min(full, next));
+      };
+      if (spec.target === 0) apply(actors.find(candidate => Number(candidate.source?.id) === reference));
+      else if (spec.target === 1) apply(actors[reference]);
+      else if (spec.target === 2) actors.forEach(apply);
+      else if (spec.target === 3) apply(enemies[reference]);
+      else enemies.forEach(apply);
+    }
+    // Maniac Control Battle: registers (or clears, with common event 0) the common event a battle hook runs. Only the "state added"
+    // hook is fired by this player's battle; the others are stored but never run (no ATB gauge, no damage pop or targeting stage).
+    controlBattleHook(state, spec) {
+      const common = spec.commonEvent !== undefined ? spec.commonEvent : Math.trunc(Number(state.game.variable(spec.commonEventVar)) || 0);
+      ((this.rpgExtra.system ||= {}).maniacHooks ||= {})[spec.hook] = { commonEvent: common, variable: spec.variable };
+    }
+    controlMessageHook(spec) {
+      const system = this.rpgExtra.system ||= {};
+      if (spec.reset) { delete system.maniacMessageHook; return; }
+      const hook = system.maniacMessageHook ||= { flags: 0 };
+      if (spec.flag && spec.commonEvent === undefined) { hook.flags |= Number(spec.flag); return; }
+      Object.assign(hook, { commonEvent: Number(spec.commonEvent) || 0, systemVariable: Number(spec.systemVariable) || 0,
+        systemString: Number(spec.systemString) || 0, userVariable: Number(spec.userVariable) || 0, userString: Number(spec.userString) || 0 });
+      if (spec.flag) hook.flags |= Number(spec.flag);
+    }
+    async runManiacMessageHook(flag) {
+      const hook = this.rpgExtra.system?.maniacMessageHook;
+      if (this.maniacMessageHookDepth || !(Number(hook?.flags) & flag) || !(Number(hook?.commonEvent) > 0)) return;
+      this.maniacMessageHookDepth = 1;
+      try { await this.runCommonEvent(hook.commonEvent); }
+      finally { this.maniacMessageHookDepth = 0; }
+    }
+    async runManiacHook(type, values) {
+      const hook = this.rpgExtra.system?.maniacHooks?.[type];
+      if (!hook || !(hook.commonEvent > 0)) return;
+      values.forEach((value, index) => this.gameState.setVariable(String(hook.variable + index), value));
+      await this.runCommonEvent(hook.commonEvent);
+    }
+    // Maniac Change Battle Command Ex is a battle-only override. Older manifests
+    // carry only `escape`, which remains supported as a legacy setting.
+    battleOptions(spec) {
+      if (spec.commands) {
+        if (!this.battleControls) return;
+        this.activeBattleOptions = { rowCommand: spec.rowCommand === true, commands: { ...spec.commands } };
+        this.battleControls.setEscape?.(spec.commands.escape !== false);
+      } else {
+        (this.rpgExtra.system ||= {}).battleEscape = spec.escape !== false;
+        this.battleControls?.setEscape?.(spec.escape !== false);
+      }
+    }
+    // Maniac Control ATB Gauge (3010). The event command is intentionally battle-only;
+    // target selectors mirror EasyRPG: actor id, party member index, party, enemy index, troop.
+    atbGauge(state, spec) {
+      if (!this.battleActors || !this.battleEnemies) { this.unsupportedCommand('atbGauge', spec); return; }
+      const operand = item => item.variableNumber !== undefined
+        ? Number(state.game.variable(String(state.game.variable(String(item.variableNumber)) || 0)) || 0)
+        : item.variable !== undefined ? Number(state.game.variable(String(item.variable)) || 0) : Number(item.value || 0);
+      const selector = Math.trunc(operand(spec.target));
+      const targets = spec.targetType === 0 ? [this.battleActors.find(actor => Number(actor.source?.id) === selector)].filter(Boolean)
+        : spec.targetType === 1 ? [this.battleActors[selector]].filter(Boolean)
+          : spec.targetType === 2 ? this.battleActors
+            : spec.targetType === 3 ? [this.battleEnemies[selector]].filter(Boolean) : this.battleEnemies;
+      const raw = operand(spec.value);
+      const amount = Math.round(spec.valueType === 1 ? raw * 3000 : raw);
+      if (!targets.length) { console.warn(`MWGP Maniac ATB gauge: no target for type ${spec.targetType}, selector ${selector}`); return; }
+      for (const battler of targets) {
+        const next = spec.operation === 0 ? amount : spec.operation === 1 ? battler.atbGauge + amount : battler.atbGauge - amount;
+        battler.atbGauge = Math.max(0, Math.min(300000, next));
+      }
+      this.refreshBattleStage();
+    }
+    // Maniac Get Battle Info, during a battle: stat modifiers, states or flags of one battler, or a head count of a side, written to
+    // variables (a battler that is not there leaves them untouched, like EasyRPG's warning path). Battle positions are not modelled
+    // (x and y read 0) and element resistance shifts are not read; a modifier is the buff level, -2..2.
+    getBattleInfo(state, spec) {
+      const actors = this.battleActors, enemies = this.battleEnemies;
+      if (!actors || !enemies) { this.unsupportedCommand('getBattleInfo', spec); return; }
+      const reference = Math.trunc(Number(spec.ref.variable !== undefined ? state.game.variable(spec.ref.variable) : spec.ref.value) || 0);
+      const first = Number(spec.variable), set = (offset, value) => state.game.setVariable(String(first + offset), Number(value));
+      const canAct = battler => battler.alive && battler.canMove !== false;
+      if (spec.target === 2 || spec.target === 4) {
+        const side = spec.target === 2 ? actors : enemies;
+        set(0, side.filter(battler => spec.info === 0 ? true : spec.info === 1 ? !battler.dead : canAct(battler)).length);
+        return;
+      }
+      const battler = spec.target === 0 ? actors.find(candidate => Number(candidate.source?.id) === reference)
+        : spec.target === 1 ? actors[reference] : enemies[reference];
+      if (!battler) { console.warn(`MWGP getBattleInfo: no battler for target ${spec.target} reference ${reference}; skipping`); return; }
+      if (spec.info === 0) [2, 3, 4, 6].forEach((param, index) => set(index, battler.buffs?.[param] || 0));
+      else if (spec.info === 1) {
+        const total = Math.max(0, (this.project?.database?.states?.length ?? 1) - 1);
+        set(0, total);
+        for (let id = 1; id <= total; id++) set(id, battler.states?.some(entry => Number(entry.id) === id) ? 1 : 0);
+      } else [0, 0, canAct(battler) ? 1 : 0, battler.guarding ? 1 : 0, 0, battler.appeared === false ? 0 : 1].forEach((value, index) => set(index, value));
+    }
+    // Maniac Edit Picture: writes width x height pixels, one 0xAARRGGBB value per variable starting at `firstVariable`, into the
+    // picture's own canvas (an image picture is first copied onto one, so the shared texture stays untouched). Flags: opaque replaces
+    // the area with fully opaque pixels, over draws without clearing, neither clears the area then draws over.
+    editPicture(state, spec) {
+      const sprite = this.picture(spec.id);
+      if (!sprite) return;
+      if (!sprite.mwgpCanvas) {
+        const resource = sprite.texture?.source?.resource;
+        const width = Math.round(sprite.texture?.width || resource?.width || 0), height = Math.round(sprite.texture?.height || resource?.height || 0);
+        if (!(width > 0 && height > 0)) return;
+        const canvas = document.createElement('canvas');
+        canvas.width = width; canvas.height = height;
+        if (resource) canvas.getContext('2d').drawImage(resource, 0, 0);
+        sprite.mwgpCanvas = canvas;
+        sprite.setTexture(mwg.Texture2D.from(canvas));
+      }
+      const canvas = sprite.mwgpCanvas, context = canvas.getContext('2d');
+      const patch = context.createImageData(spec.width, spec.height);
+      for (let i = 0; i < spec.width * spec.height; i++) {
+        const value = Math.trunc(Number(state.game.variable(String(spec.firstVariable + i)))) | 0;
+        patch.data.set([(value >> 16) & 255, (value >> 8) & 255, value & 255, spec.opaque ? 255 : (value >>> 24) & 255], i * 4);
+      }
+      if (spec.opaque) context.putImageData(patch, spec.x, spec.y);
+      else {
+        const layer = document.createElement('canvas');
+        layer.width = spec.width; layer.height = spec.height;
+        layer.getContext('2d').putImageData(patch, 0, 0);
+        if (!spec.over) context.clearRect(spec.x, spec.y, spec.width, spec.height);
+        context.drawImage(layer, spec.x, spec.y);
+      }
+      sprite.texture.source?.update?.();
+    }
+    // Maniac Edit Picture (Tile): draw map-chip tiles into a picture in the chipset's native 16px grid.
+    drawTilePicture(state, spec) {
+      const sprite = this.picture(Number(spec.id));
+      if (!sprite || !is2k3) { if (!is2k3) this.unsupportedCommand('drawTilePicture', spec); return; }
+      if (Number(spec.tilesetId || 0) !== Number(map.tilesetId || 0)) { this.unsupportedCommand('drawTilePicture.tilesetId', spec); return; }
+      if (spec.pattern !== -1 && spec.pattern !== 0) { console.warn('MWGP Edit Picture (Tile) uses chipset animation frame 0; ignoring pattern', spec.pattern); }
+      if (!sprite.mwgpCanvas) {
+        const resource = sprite.texture?.source?.resource;
+        const width = Math.round(sprite.texture?.width || resource?.width || 0), height = Math.round(sprite.texture?.height || resource?.height || 0);
+        if (!(width > 0 && height > 0)) return;
+        const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
+        if (resource) canvas.getContext('2d').drawImage(resource, 0, 0);
+        sprite.mwgpCanvas = canvas; sprite.texture = mwg.Texture2D.from(canvas);
+      }
+      const canvas = sprite.mwgpCanvas, ctx = canvas.getContext('2d'), width = Math.min(128, Math.max(0, Math.trunc(spec.width))), height = Math.min(128, Math.max(0, Math.trunc(spec.height)));
+      const x = Math.trunc(spec.x) * 16, y = Math.trunc(spec.y) * 16;
+      if (spec.wipe) ctx.clearRect(x, y, width * 16, height * 16);
+      const rawSource = chipsetAtlasCanvas ? null : (mwg.Texture2D.from(renderSheetEntries.find(entry => entry.slot === 5)?.url || '')?.source?.resource);
+      const chipIdForIndex = raw => {
+        const index = Math.max(0, Math.min(305, Math.trunc(Number(raw) || 0)));
+        const tile = spec.layer === 1 ? (index + 162 >= 306 ? 162 : index + 162) : Math.min(index, 161);
+        return tile < 2 ? tile * 1000 : tile < 3 ? 2000 : tile < 6 ? 3000 + (tile - 3) * 50 : tile < 18 ? 4000 + (tile - 6) * 50 : tile < 162 ? 5000 + tile - 18 : 10000 + tile - 162;
+      };
+      const drawChip = (chipId, dx, dy) => {
+        if (chipsetAtlasCanvas) {
+          const frame = chipsetFrameFor(chipId) - 1;
+          if (frame >= 0) ctx.drawImage(chipsetAtlasCanvas, (frame % CHIPSET_COLS) * 16, Math.floor(frame / CHIPSET_COLS) * 16, 16, 16, dx, dy, 16, 16);
+          return;
+        }
+        if (!rawSource) return;
+        const quads = chipsetTileQuads(chipId);
+        if (quads && !spec.disableAutoTile) { quads.forEach((q, i) => ctx.drawImage(rawSource, q.x, q.y, 8, 8, dx + (i % 2) * 8, dy + Math.floor(i / 2) * 8, 8, 8)); return; }
+        const cell = chipsetCellFor(chipId) || chipsetFillCellFor(chipId);
+        ctx.drawImage(rawSource, cell.x * 16, cell.y * 16, 16, 16, dx, dy, 16, 16);
+      };
+      for (let row = 0; row < height; row++) for (let column = 0; column < width; column++) {
+        const value = spec.tileMode === 'range' ? state.game.variable(String(Number(spec.tile || 0) + row * width + column)) : spec.tile;
+        drawChip(chipIdForIndex(value), x + column * 16, y + row * 16);
+      }
+      sprite.setTexture(mwg.Texture2D.from(canvas));
+      sprite.texture.source?.update?.();
+    }
+    // Maniac Show String Picture: the text drawn onto a canvas and shown as picture `id` (so Move, Tint, Erase and Change Picture Id
+    // act on it). The window skin, gradient text, letter and line spacing, effects and blend modes are not drawn; a dark translucent
+    // frame stands for the window frame.
+    showStringPicture(state, spec) {
+      const strings = this.rpgExtra.strings || {};
+      const text = spec.text.literal !== undefined ? spec.text.literal
+        : spec.text.ref !== undefined ? String(strings[Number(spec.text.ref)] ?? '')
+          : String(strings[Math.trunc(Number(state.game.variable(spec.text.refVar)))] ?? '');
+      const lines = text.split('\n');
+      const size = spec.fontSize > 0 ? spec.fontSize : 12, lineHeight = Math.round(size * 1.4), margin = spec.frame ? 6 : 0;
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      ctx.font = `${spec.bold ? 'bold ' : ''}${size}px sans-serif`;
+      const textWidth = Math.ceil(Math.max(1, ...lines.map(line => ctx.measureText(line).width)));
+      canvas.width = Math.max(1, spec.width > 0 ? spec.width : textWidth + margin * 2);
+      canvas.height = Math.max(1, spec.height > 0 ? spec.height : lines.length * lineHeight + margin * 2);
+      const draw = canvas.getContext('2d');
+      if (spec.frame) { draw.fillStyle = 'rgba(16, 16, 40, 0.75)'; draw.fillRect(0, 0, canvas.width, canvas.height); }
+      draw.font = ctx.font; draw.textBaseline = 'top';
+      lines.forEach((line, index) => {
+        const y = margin + index * lineHeight;
+        if (spec.shadow) { draw.fillStyle = 'rgba(0, 0, 0, 0.8)'; draw.fillText(line, margin + 1, y + 1); }
+        draw.fillStyle = '#ffffff'; draw.fillText(line, margin, y);
+      });
+      this.cancelPictureTween(spec.id);
+      const origin = spec.origin === 1 ? 0.5 : 0;
+      const sprite = this.pictures.show(String(spec.id), this.pictureOptions({
+        texture: mwg.Texture2D.from(canvas), x: spec.x, y: spec.y, originX: origin, originY: origin,
+        scaleX: spec.magnify / 100, scaleY: spec.magnify / 100,
+        alpha: Math.max(0, Math.min(1, (100 - spec.transparency) / 100)), rotation: 0,
+        zIndex: Number(spec.id),
+      }));
+      sprite.mwgpCanvas = canvas;
+      sprite.setTone(null);
+      sprite.pictureRotateSpeed = 0;
+    }
+    // Maniac string variables t[n] (Control Strings): kept in rpgExtra.strings so a save carries them; \T[n] in a message
+    // prints one. Supported here: assign or append text, numbers, switch states and three-piece concatenations, string to
+    // number, string length. Ranges, searching, splitting, files and the other functions are not read.
+    controlString(state, spec) {
+      const strings = this.rpgExtra.strings ||= {};
+      const intOf = operand => operand.value !== undefined ? Number(operand.value)
+        : operand.variable !== undefined ? Number(state.game.variable(operand.variable))
+          : Number(state.game.variable(String(Number(state.game.variable(operand.variableVariable)))));
+      const target = spec.target.id !== undefined ? Number(spec.target.id) : Math.trunc(Number(state.game.variable(spec.target.idVar)));
+      if (!(target > 0)) return;
+      if (spec.op === 'toNum' || spec.op === 'length') {
+        const text = String(strings[target] ?? '');
+        const value = spec.op === 'length' ? [...text].length : (Number.parseInt(text, spec.hex ? 16 : 10) || 0);
+        state.game.setVariable(spec.variable, value);
+        return;
+      }
+      const textOf = part => part.text !== undefined ? part.text
+        : part.ref !== undefined ? String(strings[Number(part.ref)] ?? '')
+          : part.refVar !== undefined ? String(strings[Math.trunc(Number(state.game.variable(part.refVar)))] ?? '')
+            : part.number !== undefined ? String(Math.trunc(intOf(part.number)))
+              : state.game.switch(String(Math.trunc(intOf(part.switchState)))) ? 'ON' : 'OFF';
+      let result = spec.parts.map(textOf).join('');
+      if (spec.pad) {   // PrependMin: a negative size pads on the right, a positive one on the left
+        const size = Math.trunc(intOf(spec.pad.size)), width = Math.abs(size), have = [...result].length;
+        if (have < width) result = size < 0 ? result + spec.pad.char.repeat(width - have) : spec.pad.char.repeat(width - have) + result;
+      }
+      strings[target] = spec.op === 'cat' ? String(strings[target] ?? '') + result : result;
+    }
+    // Maniac Rewrite Map: cells outside the map are left alone; range mode reads one tile index per cell.
+    rewriteMap(state, spec) {
+      const read = operand => Math.trunc(Number(typeof operand === 'number' ? operand : operand.value !== undefined ? operand.value
+        : operand.variable !== undefined ? state.game.variable(operand.variable)
+          : state.game.variable(String(Math.trunc(Number(state.game.variable(operand.variableVariable)))))) || 0);
+      const x = read(spec.x), y = read(spec.y);
+      const width = Math.max(0, Math.min(400, read(spec.width))), height = Math.max(0, Math.min(400, read(spec.height)));
+      const firstVariable = spec.tileMode === 'range' ? read(spec.tile) : 0;
+      const chipIdForIndex = (raw, upper) => {
+        const index = Math.max(0, Math.min(305, Math.trunc(Number(raw) || 0)));
+        const atlasIndex = upper ? (index + 162 >= 306 ? 162 : index + 162) : Math.min(index, 161);
+        return atlasIndex < 2 ? atlasIndex * 1000 : atlasIndex < 3 ? 2000 : atlasIndex < 6 ? 3000 + (atlasIndex - 3) * 50 : atlasIndex < 18 ? 4000 + (atlasIndex - 6) * 50 : atlasIndex < 162 ? 5000 + (atlasIndex - 18) : 10000 + (atlasIndex - 162);
+      };
+      for (let row = 0; row < height; row++) for (let column = 0; column < width; column++) {
+        const mapX = x + column, mapY = y + row;
+        if (mapX < 0 || mapY < 0 || mapX >= map.width || mapY >= map.height) continue;
+        const raw = spec.frame !== undefined && spec.tile === undefined ? 0
+          : spec.tileMode === 'range' ? state.game.variable(String(firstVariable + row * width + column)) : read(spec.tile);
+        const tileFrame = spec.frame !== undefined ? spec.frame : chipsetFrameFor(chipIdForIndex(raw, spec.layer === 1));
+        this.paintTile(spec.layer, mapX, mapY, tileFrame);
+      }
+    }
+    // 2000/2003 Control Switches whose target id is held in a variable.
+    setSwitchIndirect(state, spec) {
+      const id = String(state.game.variable(String(spec.variable)) ?? 0);
+      if (!(Number(id) > 0)) { console.warn(`MWGP setSwitchIndirect: variable ${spec.variable} holds ${id}, not a switch id; skipping`); return; }
+      state.game.setSwitch(id, spec.mode === 'toggle' ? !state.game.switch(id) : spec.mode === 'on');
+    }
+    // 2000/2003 Simulated Attack: the engine uses the actor's current DEF/SPI,
+    // including equipment and states, then applies its single integer variance roll.
+    simulatedAttack(state, spec) {
+      for (const id of this.actorTargets(state, { scope: spec.scope, actor: spec.actor })) {
+        const record = this.actorRecord(id);
+        const battle = { database: project.database || {}, rng: Math.random, variable: key => state.game.variable(String(key)), terms: project.database?.system?.terms || {}, items: this.rpgExtra.items || {} };
+        const battler = new ActorBattler(battle, Number(id), record, 0);
+        let damage = Math.max(0, Number(spec.atk || 0)
+          - Math.trunc(battler.param(3) * Number(spec.def || 0) / 400)
+          - Math.trunc(battler.param(5) * Number(spec.spi || 0) / 800));
+        const variance = Number(spec.variance || 0);
+        if (variance > 0 && damage > 0) {
+          const adjustment = Math.max(1, Math.trunc(variance * damage / 10));
+          damage += Math.floor(Math.random() * (adjustment + 1)) - Math.floor(adjustment / 2);
+        }
+        damage = Math.max(0, damage);
+        record.hp = Math.max(0, record.hp - damage);
+        record.dead = record.hp <= 0;
+        if (spec.variable !== undefined) state.game.setVariable?.(String(spec.variable), damage);
+      }
+    }
+    swapEvents({ a, b }) { // 2000/2003 Trade Event Locations: the two characters trade cells, like the engine's MoveTo pair
+      if (a === b) return;
+      const at = id => id === 'player' ? { x: this.mover.x, y: this.mover.y }
+        : (id === 'self' && this.currentEvent ? this.currentEvent
+          : (mapEntry?.mwgEvents || []).find(candidate => String(candidate.id) === String(id)));
+      const first = at(a), second = at(b);
+      if (!first || !second) { console.warn(`MWGP swapEvents target is not on this map ("${a}", "${b}"); skipping`); return; }
+      const x = first.x, y = first.y;
+      if (a === 'player') { this.mover.x = second.x; this.mover.y = second.y; position.x = second.x; position.y = second.y; }
+      else { first.x = second.x; first.y = second.y; }
+      if (b === 'player') { this.mover.x = x; this.mover.y = y; position.x = x; position.y = y; }
+      else { second.x = x; second.y = y; }
       this.updateCamera();
     }
     playBgm(track) { this.playTrack('bgm', track); }
@@ -2494,10 +4074,16 @@ export async function startMwgPlayer(canvas, project) {
         if (extra[store][id] === 0) delete extra[store][id];
       }
       if (command.changeParty) {
-        const id = Number(command.changeParty.actorId);
-        extra.party = command.changeParty.add
+        const id = command.changeParty.actorVariable !== undefined ? Number(state.game.variable(String(command.changeParty.actorVariable)) ?? 0) : Number(command.changeParty.actorId);
+        const party = command.changeParty.add
           ? (extra.party.includes(id) ? extra.party : [...extra.party, id])
           : extra.party.filter(member => member !== id);
+        if (party.length !== extra.party.length || party.some((member, index) => member !== extra.party[index])) {
+          extra.party = party;
+          // Game_Followers.refresh runs whenever the party changes. Rebuild now so
+          // added/removed members and a new leader are reflected immediately.
+          this.refreshPartyVisuals();
+        }
       }
     }
     actorRecord(id) {
@@ -2512,7 +4098,7 @@ export async function startMwgPlayer(canvas, project) {
         const maxMp = Math.max(0, actorParamBase(actor, klass, 1, level));
         // The database profile is the actor's starting profile text (Game_Actor#initialize); Change
         // Actor Text events overwrite the record, and the Status screen shows it.
-        this.rpgExtra.actors[key] = { states: [], skills: [], equips: {}, profile: String(actor?.profile || ''), level, classId: Number(actor?.classId || 0), hp: maxHp, maxHp, mp: maxMp, maxMp };
+        this.rpgExtra.actors[key] = { states: [], skills: [], equips: startingEquips(actor), profile: String(actor?.profile || ''), level, classId: Number(actor?.classId || 0), hp: maxHp, maxHp, mp: maxMp, maxMp };
       }
       return this.rpgExtra.actors[key];
     }
@@ -2558,9 +4144,11 @@ export async function startMwgPlayer(canvas, project) {
       }
       if (command.changeClass) {
         const spec = command.changeClass;
-        const record = this.actorRecord(spec.actor);
-        record.classId = Number(spec.classId);
-        this.refreshActorStats(spec.actor, record);
+        const ids = spec.party ? [...(this.rpgExtra.party || [])] : [spec.actorVariable !== undefined ? Number(state.game.variable(String(spec.actorVariable)) ?? 0) : spec.actor];
+        for (const id of ids) { const record = this.actorRecord(id);
+          record.classId = Number(spec.classId);
+          if (project.database?.classes?.[record.classId]?.battleCommands) record.battleCommands = [...project.database.classes[record.classId].battleCommands];
+          this.refreshActorStats(id, record); }
       }
       if (command.changeState) {
         for (const id of this.actorTargets(state, command.changeState)) {
@@ -2576,10 +4164,12 @@ export async function startMwgPlayer(canvas, project) {
       }
       if (command.changeSkill) {
         for (const id of this.actorTargets(state, command.changeSkill)) {
+          const skill = command.changeSkill.skillVariable !== undefined ? Number(state.game.variable(String(command.changeSkill.skillVariable)) ?? 0) : command.changeSkill.skill;
+          if (!Number.isInteger(skill) || skill <= 0) { console.warn(`MWGP changeSkill names an invalid skill id ${skill}; skipping`); continue; }
           const record = this.actorRecord(id);
           record.skills = command.changeSkill.learn
-            ? (record.skills.includes(command.changeSkill.skill) ? record.skills : [...record.skills, command.changeSkill.skill])
-            : record.skills.filter(skillId => skillId !== command.changeSkill.skill);
+            ? (record.skills.includes(skill) ? record.skills : [...record.skills, skill])
+            : record.skills.filter(skillId => skillId !== skill);
         }
       }
       if (command.changeEquipment) {
@@ -2590,8 +4180,14 @@ export async function startMwgPlayer(canvas, project) {
           slot = itemKind === 1 ? 1 : itemKind;
           if (!itemKind) { console.warn('MWGP equipment variable names an id that is not a weapon or armor', item); return; }
         }
-        if (item) this.actorRecord(actor).equips[String(slot)] = { id: Number(item), kind: Number(slot) === 1 ? 'weapon' : 'armor' };
-        else delete this.actorRecord(actor).equips[String(slot)];
+        const { party, actorVariable } = command.changeEquipment;
+        const ids = party ? [...(this.rpgExtra.party || [])] : [actorVariable !== undefined ? Number(state.game.variable(String(actorVariable)) ?? 0) : actor];
+        for (const id of ids) {
+          const record = this.actorRecord(id);
+          if (Number(slot) === 6) record.equips = {};   // take off everything
+          else if (item) record.equips[String(slot)] = { id: Number(item), kind: Number(slot) === 1 ? 'weapon' : 'armor' };
+          else delete record.equips[String(slot)];
+        }
       }
       if (command.changeProfile) this.actorRecord(command.changeProfile.actor).profile = command.changeProfile.profile;
     }
@@ -2599,8 +4195,47 @@ export async function startMwgPlayer(canvas, project) {
     // Game_System keeps these; saves round-trip them through rpgExtra.system. Only menuAccess, saveAccess and
     // the battle/victory/defeat audio have a consumer here; see the compatibility notes in convert-mv.js.
     setSystemFlag({ key, value }) {
+      if (key === 'changeBattleCommands') {
+        const mode = Number(value?.mode || 0);
+        const actorIds = mode === 0 ? [...(this.rpgExtra.party || [])]
+          : [mode === 2 ? Number(this.gameState.variable(String(value.actorId)) ?? 0) : Number(value.actorId)];
+        const commandId = Number(value?.commandId || 0);
+        const definition = project.database?.battleCommands?.[commandId];
+        for (const id of actorIds) {
+          const actor = project.database?.actors?.[Number(id)];
+          if (!actor || !id) continue;
+          const record = this.actorRecord(id);
+          const commands = [...(record.battleCommands ?? actor.battleCommands ?? [])].filter(command => Number(command) > 0);
+          if (value?.add) {
+            if (!definition) { console.warn(`MWGP Change Battle Commands: invalid command ${commandId}`); continue; }
+            if (!commands.includes(commandId) && commands.length < 6) commands.push(commandId);
+          } else if (commandId === 0) commands.length = 0;
+          else { const index = commands.indexOf(commandId); if (index >= 0) commands.splice(index, 1); }
+          record.battleCommands = commands;
+        }
+        return;
+      }
+      const comboActor = /^battleCombo:(\d+)$/.exec(String(key));
+      if (is2k3 && comboActor) {
+        const actorId = Number(comboActor[1]);
+        // Game_Interpreter_Battle::CommandEnableCombo ignores actors outside the party.
+        if ((this.rpgExtra.party || []).some(id => Number(id) === actorId)) {
+          const record = this.actorRecord(actorId);
+          record.battleCombo = {
+            command: Math.trunc(Number(value?.command ?? -1)),
+            multiple: Math.max(1, Math.trunc(Number(value?.multiple ?? 1)) || 1),
+          };
+        }
+        return;
+      }
+      if (key === 'atbMode' && is2k3) {
+        const system = this.rpgExtra.system ||= {};
+        system.atbMode = system.atbMode !== true;
+        return;
+      }
       (this.rpgExtra.system ||= {})[key] = value;
       if (key === 'encounterAccess') this.rearmEncounter();
+      if (/^vehicleImage:[012]$/.test(String(key))) this.refreshVehicleSprites();
     }
     // 312 MP, 315 EXP, 317 parameter, 326 TP. TP has no battle model, so it is only recorded on the actor.
     applyActorStat(state, spec) {
@@ -2623,49 +4258,79 @@ export async function startMwgPlayer(canvas, project) {
       }
     }
     changeActorText({ actor, field, text }) { this.actorRecord(actor)[field] = text; }
-    changeActorImages(spec) { Object.assign(this.actorRecord(spec.actor), { characterName: spec.characterName, characterIndex: spec.characterIndex, faceName: spec.faceName, faceIndex: spec.faceIndex, battlerName: spec.battlerName }); }
+    changeActorImages(spec) {
+      Object.assign(this.actorRecord(spec.actor), { characterName: spec.characterName, characterIndex: spec.characterIndex, faceName: spec.faceName, faceIndex: spec.faceIndex, battlerName: spec.battlerName });
+      const partyIndex = (this.rpgExtra.party || []).findIndex(id => Number(id) === Number(spec.actor));
+      if (partyIndex === 0) this.refreshPartyVisuals();
+      else if (partyIndex > 0) this.buildFollowers(this.world);
+    }
     // 124 Control Timer: counts down in seconds while the map runs; condition 111/timer reads it, and
     // Sprite_Timer shows the remaining time at the top right of the screen while it works.
-    setTimer(spec) {
-      if (spec.stop) { if (this.rpgExtra.timer) this.rpgExtra.timer.working = false; this.hideTimer(); return; }
-      this.rpgExtra.timer = { seconds: Math.max(0, Number(spec.start || 0)), working: true };
-      this.showTimer();
+    // 124 Control Timer: counts down in seconds while the map runs; condition 111/timer reads it, and
+    // Sprite_Timer shows the remaining time at the top right of the screen while it works. RPG2003 has
+    // two independent timers: id 0 lives in rpgExtra.timer (existing saves keep working), id 1 in
+    // rpgExtra.timer2. Conditions and the kind-7 operand read the first unless the command names id 1.
+    setTimer(spec, state) {
+      const key = Number(spec.id) >= 1 ? 'timer2' : 'timer';
+      const get = () => this.rpgExtra[key];
+      if (spec.stop) { const t = get(); if (t) t.working = false; this.hideTimer(spec.id); return; }
+      // RM2000/2003 split the engine's one timer command in three: set the time (without starting), start, stop.
+      if (spec.set !== undefined || spec.setVariable !== undefined) {
+        const seconds = spec.set !== undefined ? Number(spec.set) : Number(state?.game?.variable(String(spec.setVariable)) || 0);
+        const t = get();
+        this.rpgExtra[key] = { seconds: Math.max(0, seconds), working: Boolean(t?.working) };
+        return;
+      }
+      if (spec.resume) { const t = get(); if (t) { t.working = true; this.showTimer(spec.id); } return; }
+      this.rpgExtra[key] = { seconds: Math.max(0, Number(spec.start || 0)), working: true };
+      this.showTimer(spec.id);
     }
     tickTimer(dt) {
-      const timer = this.rpgExtra.timer;
-      if (!timer?.working) { this.hideTimer(); return; }
-      timer.seconds = Math.max(0, timer.seconds - dt);
-      if (timer.seconds <= 0) timer.working = false;   // the engine's onExpire aborts a battle; on the map nothing else happens
-      this.updateTimerDisplay();
+      for (const id of [0, 1]) {
+        const timer = this.rpgExtra[Number(id) >= 1 ? 'timer2' : 'timer'];
+        if (!timer?.working) { this.hideTimer(id); continue; }
+        timer.seconds = Math.max(0, timer.seconds - dt);
+        if (timer.seconds <= 0) timer.working = false;   // the engine's onExpire aborts a battle; on the map nothing else happens
+        this.updateTimerDisplay(id);
+      }
     }
-    // Sprite_Timer: a small dark band with the M:SS count, top right, above the map and below the windows.
-    showTimer() {
-      if (this.timerBox || typeof mwg === 'undefined' || !this.stage) return;
+    // Sprite_Timer: a small dark band with the M:SS count, top right, above the map and below the windows;
+    // the second timer stacks underneath while it works.
+    showTimer(id = 0) {
+      this.timerBoxes ||= {};
+      if (this.timerBoxes[id] || typeof mwg === 'undefined' || !this.stage) return;
       try {
+        const slot = this.rpgExtra[Number(id) >= 1 ? 'timer2' : 'timer'];
         const band = new mwg.TintedSprite({ texture: gradientTexture(mwg) });
         band.width = 110; band.height = 32;
-        const label = new mwg.Label({ text: formatTimer(this.rpgExtra.timer?.seconds), size: 20, color: 0xffffff, align: 'right' });
+        const label = new mwg.Label({ text: formatTimer(slot?.seconds), size: 20, color: 0xffffff, align: 'right' });
         label.anchor?.set(1, 0); label.x = 102; label.y = 5;
         const box = new mwg.Container2D();
         box.addChild(band); box.addChild(label);
-        box.x = Math.max(0, (game.width || 816) - 118); box.y = 8;
+        box.x = Math.max(0, (game.width || 816) - 118); box.y = 8 + Number(id) * 40;
         this.stage.addChild(box);
-        this.timerBox = { box, label, shown: null };
-        this.updateTimerDisplay(true);
-      } catch { this.timerBox = null; }
+        this.timerBoxes[id] = { box, label, shown: null };
+        this.updateTimerDisplay(id, true);
+      } catch { this.timerBoxes[id] = null; }
     }
-    updateTimerDisplay(force = false) {
-      const timer = this.rpgExtra.timer;
-      if (!timer?.working) { this.hideTimer(); return; }
-      if (!this.timerBox) { this.showTimer(); return; }
+    updateTimerDisplay(id = 0, force = false) {
+      const timer = this.rpgExtra[Number(id) >= 1 ? 'timer2' : 'timer'];
+      if (!timer?.working) { this.hideTimer(id); return; }
+      this.timerBoxes ||= {};
+      if (!this.timerBoxes[id]) { this.showTimer(id); return; }
       const text = formatTimer(timer.seconds);
-      if (force || text !== this.timerBox.shown) { this.timerBox.shown = text; try { this.timerBox.label.setText ? this.timerBox.label.setText(text) : (this.timerBox.label.text = text); } catch { /* label gone */ } }
+      const shown = this.timerBoxes[id];
+      if (force || text !== shown.shown) { shown.shown = text; try { shown.label.setText ? shown.label.setText(text) : (shown.label.text = text); } catch { /* label gone */ } }
     }
-    hideTimer() {
-      if (!this.timerBox) return;
-      this.timerBox.box.removeFromParent?.();
-      this.timerBox.box.destroy?.({ children: true });
-      this.timerBox = null;
+    hideTimer(id) {
+      const ids = id === undefined ? Object.keys(this.timerBoxes || {}) : [id];
+      for (const key of ids) {
+        const box = this.timerBoxes?.[key];
+        if (!box) continue;
+        box.box.removeFromParent?.();
+        box.box.destroy?.({ children: true });
+        delete this.timerBoxes[key];
+      }
     }
     // 206 Get on/off Vehicle, the same action as pressing the vehicle key facing one.
     boardVehicle() { this.tryVehicleAction(); }
@@ -2844,7 +4509,7 @@ export async function startMwgPlayer(canvas, project) {
     // 233 Rotate Picture: Game_Picture.rotate(speed) turns the picture speed / 2 degrees every frame (60 per second),
     // about its origin; a new Show Picture resets it (the sprite is recreated).
     rotatePicture({ id, speed }) {
-      const sprite = this.pictureSprites.get(id);
+      const sprite = this.picture(id);
       if (sprite) sprite.pictureRotateSpeed = Number(speed) / 2 * 60 * Math.PI / 180;
     }
     // 285 Get Location Info, evaluated with Game_Map's own rules: terrainTag is the first non-zero flags>>12 from
@@ -2857,7 +4522,14 @@ export async function startMwgPlayer(canvas, project) {
       const tile = layer => (inside ? map.data?.[layer * size + y * map.width + x] || 0 : 0);
       let value = 0;
       if (spec.info === 0) { for (const layer of [3, 2, 1, 0]) { const tag = Number(tilesetFlags[tile(layer)] ?? 0) >> 12; if (tag > 0) { value = tag; break; } } }
-      else if (spec.info === 1) value = Number((mapEntry.mwgEvents || []).find(event => Number(event.x) === x && Number(event.y) === y && !this.erasedEvents.has(event.id))?.id ?? 0) || 0;
+      else if (spec.info === 1) {
+        // Game_Map::GetEventAt(..., false) walks the map event list backwards
+        // and returns the first event at the coordinate, whether its page is
+        // active or not. This matters when events overlap: the last map event
+        // wins, and a moved/cloned event uses its current coordinates.
+        const event = [...(mapEntry.mwgEvents || [])].reverse().find(candidate => Number(candidate.x) === x && Number(candidate.y) === y && !this.erasedEvents.has(candidate.id));
+        value = Number(event?.id ?? 0) || 0;
+      }
       else if (spec.info >= 2 && spec.info <= 5) value = tile(spec.info - 2);
       else value = tile(5);
       state.game.setVariable(String(spec.variable), value);
@@ -2910,8 +4582,16 @@ export async function startMwgPlayer(canvas, project) {
       this.eventAlpha.set(eventId, alpha);
       if (item) item.sprite.alpha = alpha;
     }
-    eraseEvent() {
-      const event = this.currentEvent;
+    // EasyRPG Destroy Map Event: the same removal as Erase Event, for the event named by id (or by a variable's value).
+    destroyMapEvent(state, spec) {
+      let id = spec.idVar !== undefined ? Number(state.game.variable(spec.idVar)) : Number(spec.id);
+      if (id === 0 || id === 10005) id = Number(this.currentEvent?.id);
+      const event = (mapEntry?.mwgEvents || []).find(candidate => Number(candidate.id) === id);
+      if (!event) { console.warn(`MWGP destroyMapEvent: no event ${id} on this map; skipping`); return; }
+      this.eraseEvent(event);
+    }
+    eraseEvent(target) {
+      const event = target || this.currentEvent;
       if (!event || this.erasedEvents.has(event.id)) return;
       this.erasedEvents.add(event.id);
       const index = (this.eventSprites || []).findIndex(item => item.event === event);
@@ -2923,21 +4603,23 @@ export async function startMwgPlayer(canvas, project) {
     }
     screenTint({ tone, duration, wait }) {
       if (!this.screenEffects) return Promise.resolve();
-      const [r = 0, g = 0, b = 0, gray = 0] = tone || [];
-      const clamp = n => Math.max(-255, Math.min(255, Math.round(Number(n) || 0)));
-      const mix = n => Math.max(0, Math.min(255, 128 + Math.round(clamp(n) / 2) + Math.round(clamp(gray) / 4)));
-      if (!r && !g && !b && !gray) this.screenEffects.clear();
-      // The overlay holds one flat wash, so MV's tone (a per-channel offset
-      // plus a grey desaturation) is approximated as a single colour wash at
-      // the strongest channel's strength; the fade duration is a blocking wait
-      // rather than a gradual transition, which the widget cannot express.
-      else this.screenEffects.setTint((mix(r) << 16) | (mix(g) << 8) | mix(b),
-        Math.max(0, Math.min(1, Math.max(Math.abs(clamp(r)), Math.abs(clamp(g)), Math.abs(clamp(b)), Math.abs(clamp(gray))) / 255)));
-      return wait ? new Promise(resolve => setTimeout(resolve, duration * 1000)) : Promise.resolve();
+      const [red = 0, green = 0, blue = 0, gray = 0] = tone || [];
+      const value = { red: Number(red) || 0, green: Number(green) || 0, blue: Number(blue) || 0, gray: Number(gray) || 0 };
+      // mwg's ScreenEffects.tone applies the exact RGSS/MV tone (a per-channel offset plus a gray
+      // desaturation) as a live filter over the world layer, interpolated over the command's duration.
+      if (!value.red && !value.green && !value.blue && !value.gray) this.screenEffects.clearTone?.();
+      else if (typeof this.screenEffects.tone === 'function') this.screenEffects.tone(value, Math.max(0, Number(duration) || 0));
+      else this.screenEffects.setTone?.(value);
+      const seconds = Math.max(0, Number(duration) || 0);
+      return wait ? new Promise(resolve => setTimeout(resolve, seconds * 1000)) : Promise.resolve();
     }
-    screenShake({ power, duration, wait }) {
-      this.shake = { power: Math.max(0, power), until: Date.now() + duration * 1000 };
-      return wait ? new Promise(resolve => setTimeout(resolve, duration * 1000)) : Promise.resolve();
+    screenShake({ power, speed, duration, wait }) {
+      // mwg Camera.shake owns the offset; without a camera (pure-canvas path) the local jitter stays.
+      const seconds = Math.max(0, Number(duration) || 0);
+      const magnitude = Math.max(0, Number(power) || 0);
+      if (this.camera?.shake) this.camera.shake(magnitude, seconds);
+      else this.shake = { power: magnitude, speed: Number(speed || 5), until: Date.now() + seconds * 1000 };
+      return wait ? new Promise(resolve => setTimeout(resolve, seconds * 1000)) : Promise.resolve();
     }
     // Event-script Ruby (XP/VX/Ace) that the converter transpiled to JS; see rgss-script.js.
     async runScript(script, state) {
@@ -3199,11 +4881,16 @@ export async function startMwgPlayer(canvas, project) {
       const slot = await this.pickSlot(request => this.presentDialogue(request), { forSave: true });
       if (slot) this.saveGame(slot);
     }
+    // 2000/2003 Open Load Menu (code 5001): the same file window as MV 352; cancelling loads nothing.
+    async promptLoadGame() {
+      const slot = await this.pickSlot(request => this.presentDialogue(request), { forSave: false });
+      if (slot) this.loadGame(slot);
+    }
     // ---- save files: SLOT_COUNT numbered slots, each with a one-line summary ---------------------------------
     slotLeader() {
       const id = Number((this.rpgExtra.party || [])[0]);
       const actor = project.database?.actors?.[id];
-      return actor ? { name: actor.name, level: Number(this.rpgExtra.actors?.[String(id)]?.level || actor.initialLevel || 1) } : null;
+      return actor ? { name: actor.name, level: Number(this.rpgExtra.actors?.[String(id)]?.level || actor.initialLevel || 1), hp: Number(this.rpgExtra.actors?.[String(id)]?.hp || 0) } : null;
     }
     savedSlots() {
       const slots = new Map();
@@ -3282,7 +4969,9 @@ export async function startMwgPlayer(canvas, project) {
       this.disposed = true;
       this.routeGeneration = (this.routeGeneration || 0) + 1;
       window.removeEventListener('keydown', this.saveKey);
+      window.removeEventListener('keydown', this.onRawKeyDown); window.removeEventListener('keyup', this.onRawKeyUp); window.removeEventListener('blur', this.onRawBlur);
       canvas?.removeEventListener('pointerdown', this.onPointerDown);
+      canvas?.removeEventListener('pointermove', this.onPointerMove);
       if (this.gathering) { const done = this.gathering; this.gathering = null; done(); }
       this.audio?.stopAll();
       this.windows?.destroy();
@@ -3350,6 +5039,10 @@ export async function startMwgPlayer(canvas, project) {
 // d-pad and left stick walk). Pad 0 to 3 are bound; a pad that is not connected does nothing.
 function bindPlayerInput(mwg) {
   mwg.Input.bind('dash', ['ShiftLeft', 'ShiftRight']);
+  // Keys Key Input Processing (2000/2003) can ask for.
+  mwg.Input.bind('rm2kCancel', ['Escape', 'KeyX', 'Numpad0']);
+  for (let digit = 0; digit <= 9; digit++) mwg.Input.bind(`rm2kDigit${digit}`, [`Digit${digit}`, `Numpad${digit}`]);
+  ['NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide', 'NumpadDecimal'].forEach((code, index) => mwg.Input.bind(`rm2kOperator${index}`, [code]));
   for (let pad = 0; pad < 4; pad++) {
     mwg.Input.bindButton('confirm', pad, [0]);
     mwg.Input.bindButton('dash', pad, [2]);
@@ -3365,9 +5058,9 @@ function bindPlayerInput(mwg) {
   }
 }
 
-// The character graphics of the followers (party members 2 to 4) are preloaded with the event graphics.
+// Party changes can make any database actor the leader or a follower, so preload each actor's base character sheet.
 function followerCharacterNames(project) {
-  return (project.initialParty || []).slice(1, 4).map(id => project.database?.actors?.[Number(id)]?.characterName).filter(Boolean);
+  return Object.values(project.database?.actors || {}).map(actor => actor?.characterName).filter(Boolean);
 }
 
 // A particle bitmap: a white streak, or a white disc for snow, as the engine's Weather sprite draws them.
@@ -3497,9 +5190,11 @@ export function autotileDrawOps(tile, slot, flags = []) {
   return ops;
 }
 
-// Lazy lookup: the shape tables are declared further down this module.
+// The floor and wall shape tables are mwg's own (RPGM_FLOOR_AUTOTILE_TABLE / RPGM_WALL_AUTOTILE_TABLE, read from the global bundle when first used); only the
+// waterfall table, which the library does not export, is kept here.
 function autotileTable(name) {
-  return name === 'wall' ? WALL_AUTOTILE_TABLE : name === 'waterfall' ? WATERFALL_AUTOTILE_TABLE : FLOOR_AUTOTILE_TABLE;
+  const library = globalThis.mwg;
+  return name === 'wall' ? library.RPGM_WALL_AUTOTILE_TABLE : name === 'waterfall' ? WATERFALL_AUTOTILE_TABLE : library.RPGM_FLOOR_AUTOTILE_TABLE;
 }
 
 // Every place a command can contain nested command arrays — if/else branches, a loop body,
@@ -3507,7 +5202,7 @@ function autotileTable(name) {
 // prepareEventCommands only need to know this shape once.
 function childBlocks(command) {
   return [command.then, command.else, command.loop, ...(command.branches || []), command.cancelBranch,
-    ...Object.values(command.battle?.branches || {})].filter(Boolean);
+    ...Object.values(command.battle?.branches || {}), ...Object.values(command.inlineStory?.passages || {}), command.shop?.transaction, command.shop?.noTransaction, command.inn?.stay, command.inn?.noStay].filter(Boolean);
 }
 
 function collectRouteImageNames(commands) {
@@ -3515,6 +5210,23 @@ function collectRouteImageNames(commands) {
   for (const command of commands || []) {
     if (command.routeImage?.image?.name) names.push(command.routeImage.image.name);
     for (const block of childBlocks(command)) names.push(...collectRouteImageNames(block));
+  }
+  return names;
+}
+function collectActorImageNames(commands) {
+  const names = [];
+  for (const command of commands || []) {
+    if (command.changeActorImages?.characterName) names.push(command.changeActorImages.characterName);
+    for (const block of childBlocks(command)) names.push(...collectActorImageNames(block));
+  }
+  return names;
+}
+function collectVehicleImageNames(commands) {
+  const names = [];
+  for (const command of commands || []) {
+    const flag = command.systemFlag;
+    if (/^vehicleImage:[012]$/.test(String(flag?.key || '')) && flag.value?.name) names.push(flag.value.name);
+    for (const block of childBlocks(command)) names.push(...collectVehicleImageNames(block));
   }
   return names;
 }
@@ -3581,8 +5293,8 @@ function collectMeNames(commands) {
 // changeParty commands populate it.
 function freshExtraState() {
   return {
-    gold: 0, items: {}, weapons: {}, armors: {}, party: [], actors: {}, playerName: '', system: {}, timer: null,
-    steps: 0, playtime: 0, saveCount: 0, battleCount: 0, winCount: 0, escapeCount: 0
+    gold: 0, items: {}, weapons: {}, armors: {}, party: [], actors: {}, playerName: '', system: {}, timer: null, timer2: null,
+    steps: 0, playtime: 0, frameCount: 0, saveCount: 0, battleCount: 0, winCount: 0, escapeCount: 0, defeatCount: 0
   };
 }
 
@@ -3643,16 +5355,6 @@ export async function runBattleFallback(setup, present) {
   }
   await present({ text: 'Victoire !' });
   return 'win';
-}
-
-// Maps an MV picture tone ([r, g, b, gray] offsets plus desaturation) onto a
-// single multiply color, the same approximation as the screen tint: per-sprite
-// alpha is already owned by opacity, so only the color travels here.
-function pictureToneColor(tone) {
-  const [r = 0, g = 0, b = 0, gray = 0] = tone || [];
-  const clamp = n => Math.max(-255, Math.min(255, Math.round(Number(n) || 0)));
-  const mix = n => Math.max(0, Math.min(255, 128 + Math.round(clamp(n) / 2) + Math.round(clamp(gray) / 4)));
-  return (mix(r) << 16) | (mix(g) << 8) | mix(b);
 }
 
 // Clamps a map position into the map rectangle (floored). Pure so
@@ -3745,9 +5447,26 @@ export function routeSegments(steps) {
   const segments = [];
   let chunk = [];
   for (const step of steps || []) {
-    if (step?.script !== undefined) {
+    if (step?.script !== undefined || step?.addMove || step?.addFace || step?.addJump || step?.addToggle || step?.addSetting || step?.addSwitch || step?.addGraphic || step?.addSound || step?.routeOption || step?.routeThrough || step?.routeImage || step?.routeSwitch || step?.sound) {
       if (chunk.length) { segments.push({ steps: chunk }); chunk = []; }
-      segments.push({ script: step.script });
+      if (step.script !== undefined) segments.push({ script: step.script });
+      else if (step.addMove) segments.push({ addMove: step.addMove });
+      else if (step.addFace) segments.push({ addFace: step.addFace });
+      else if (step.addJump) segments.push({ addJump: step.addJump });
+      else if (step.addToggle) segments.push({ addToggle: step.addToggle });
+      else if (step.addSetting) segments.push({ addSetting: step.addSetting });
+      else if (step.addSwitch) segments.push({ addSwitch: step.addSwitch });
+      else if (step.addGraphic) segments.push({ addGraphic: step.addGraphic });
+      else if (step.addSound) segments.push({ addSound: step.addSound });
+      else if (step.routeOption) segments.push({ routeOption: step.routeOption });
+      else if (step.routeThrough) segments.push({ routeThrough: step.routeThrough });
+      else if (step.routeImage) segments.push({ routeImage: step.routeImage });
+      else if (step.routeSwitch) segments.push({ routeSwitch: step.routeSwitch });
+      else segments.push({ sound: step.sound });
+    } else if (step && step.transp !== undefined) {
+      // A transparency step stands alone: the scene applies the alpha between movement chunks.
+      if (chunk.length) { segments.push({ steps: chunk }); chunk = []; }
+      segments.push({ transp: step.transp });
     } else if (step) chunk.push(step);
   }
   if (chunk.length) segments.push({ steps: chunk });
@@ -3760,6 +5479,7 @@ export function toRouteSteps(steps, aim = null) {
   const out = [];
   for (const step of steps || []) {
     if (!step || typeof step !== 'object') continue;
+    if (step.transp !== undefined) continue;   // applied as a route segment, not a runner step
     if (step.wait !== undefined) out.push({ wait: Math.max(0, Number(step.wait) || 0) });
     else if (step.turn) {
       if (step.turn === 'toward' || step.turn === 'away') { if (aim) out.push({ turn: step.turn, target: aim }); }
@@ -3776,29 +5496,11 @@ export function toRouteSteps(steps, aim = null) {
   return out;
 }
 
-// Foreground.js layer pick, pure so tools/test-smoke.mjs can pin it in Node:
-// 'a' when the A switch is on, 'b' when it is off but B is on and neither
-// hide-switch is, 'a' again otherwise, null when every all-off combination
-// hides both. Mirrors the plugin's updateForeground gates exactly.
-export function selectForegroundLayer(a, b, isOn) {
-  if (!a && !b) return null;
-  const on = id => !id || !!isOn(id);
-  const aOn = on(a?.switch), bOn = on(b?.switch);
-  const bClear = !!b && bOn && !(b.notSwitch && isOn(b.notSwitch)) && !(b.notSwitch2 && isOn(b.notSwitch2));
-  // A set id of 0/undefined counts as unset: on() already treats it as on, so
-  // compare the raw ids (not the resolved states) for the gate combinations.
-  const hidden = (a?.switch && b?.switch && !aOn && !bOn) || (a?.switch && !b?.switch && !aOn) || (b?.switch && !a?.switch && !bOn && !a?.name);
-  if (hidden) return null;
-  if (aOn && a) return 'a';
-  if (bClear) return 'b';
-  return a ? 'a' : null;
-}
-
-// Tiling origin in px for one Foreground.js axis: full map-scroll rate for `!`
-// zero-foregrounds, half rate for loop flags, screen-fixed otherwise. Scroll
-// and drift arrive in tiles; tilePx scales back to px like the plugin's
-// display * tileWidth(/2) origins.
-export function foregroundOrigin(loop, zero, scrollTiles, driftTiles, tilePx) {
+// Tiling origin in px for one parallax axis: full map-scroll rate for `!`
+// zero-parallax images, half rate for loop flags, screen-fixed otherwise.
+// Scroll and drift arrive in tiles; tilePx scales back to px, the same
+// `Game_Map.parallaxOx` maths the engine uses.
+export function tileOrigin(loop, zero, scrollTiles, driftTiles, tilePx) {
   if (zero) return (scrollTiles + driftTiles) * tilePx;
   if (loop) return (scrollTiles + driftTiles) * tilePx / 2;
   return 0;
@@ -3816,6 +5518,18 @@ export class JumpSignal extends Error {
   }
 }
 
+// Starting equipment from a database actor row: converters store the five
+// loadout ids as numbers (weapon, shield, armor, helmet, accessory), which
+// become record slots 1-5; any other shape (MV objects, missing) seeds
+// nothing. Pure so tests can pin it; actorRecord applies it to new records.
+export function startingEquips(actor) {
+  const equips = {};
+  for (const [index, itemId] of (actor?.equips || []).entries()) {
+    if (typeof itemId === 'number' && itemId > 0 && index < 5) equips[String(index + 1)] = { id: itemId, kind: index === 0 ? 'weapon' : 'armor' };
+  }
+  return equips;
+}
+
 // Game-data variable operands resolved from player-held state (no engine
 // needed): inventory counts, the player's live position, party membership,
 // and the counters the engine's "Other" game data exposes (map, gold,
@@ -3826,9 +5540,23 @@ export class JumpSignal extends Error {
 export function resolveGameDataOperand(extra, context, spec) {
   const store = { itemCount: 'items', weaponCount: 'weapons', armorCount: 'armors' }[spec?.kind];
   if (store) return Number(extra?.[store]?.[String(spec.id)] || 0);
+  if (spec?.kind === 'unifiedItemCount') {
+    const id = Number(spec.id), itemKind = Number(context?.itemKinds?.[String(id)] || 0);
+    if (spec.equipped) return (extra?.party || []).reduce((count, actorId) => count + Object.values(extra?.actors?.[String(actorId)]?.equips || {}).filter(equip => Number(equip?.id) === id).length, 0);
+    const inventory = itemKind === 1 ? extra?.weapons : itemKind >= 2 && itemKind <= 5 ? extra?.armors : extra?.items;
+    return Number(inventory?.[String(id)] || 0);
+  }
+  if (spec?.kind === 'equippedItemCount') {
+    const itemId = Number(spec.id);
+    return (extra?.party || []).reduce((count, actorId) => {
+      const equips = extra?.actors?.[String(actorId)]?.equips || {};
+      return count + Object.values(equips).filter(equip => Number(equip?.id) === itemId).length;
+    }, 0);
+  }
   switch (spec?.kind) {
     case 'playerX': return Number(context?.playerX ?? 0);
     case 'playerY': return Number(context?.playerY ?? 0);
+    case 'event': return Number(context?.eventData?.(spec.id, spec.sub) ?? 0);
     case 'partyMember': return Number(extra?.party?.[Number(spec.index)] ?? 0);
     case 'mapId': return Number(context?.mapId ?? 0);
     case 'partySize': return (extra?.party || []).length;
@@ -3840,6 +5568,23 @@ export function resolveGameDataOperand(extra, context, spec) {
     case 'battleCount': return Number(extra?.battleCount || 0);
     case 'winCount': return Number(extra?.winCount || 0);
     case 'escapeCount': return Number(extra?.escapeCount || 0);
+    case 'defeatCount': return Number(extra?.defeatCount || 0);
+    case 'timer2': return extra?.timer2 ? Math.ceil(Number(extra.timer2.seconds || 0)) : 0;
+    case 'frameCount': return Number(extra?.frameCount || 0);
+    case 'systemDate': { const now = new Date(); return (now.getFullYear() % 100) * 10000 + (now.getMonth() + 1) * 100 + now.getDate(); }
+    case 'systemTime': { const now = new Date(); return now.getHours() * 10000 + now.getMinutes() * 100 + now.getSeconds(); }
+    case 'actor': { // 2000/2003 actor-stat operand: read through the scene so the database params resolve
+      if (typeof context?.actorStat !== 'function') { console.warn('MWGP actor game-data operand has no resolver; reading 0', spec); return 0; }
+      return Number(context.actorStat(spec.actor, spec.sub) ?? 0);
+    }
+    case 'enemy': {
+      if (typeof context?.enemyStat !== 'function') { console.warn('MWGP enemy game-data operand has no resolver; reading 0', spec); return 0; }
+      return Number(context.enemyStat(spec.index, spec.sub) ?? 0);
+    }
+    case 'partyActor': {
+      if (typeof context?.partyActorStat !== 'function') { console.warn('MWGP party-member game-data operand has no resolver; reading 0', spec); return 0; }
+      return Number(context.partyActorStat(spec.index, spec.sub) ?? 0);
+    }
     default: console.warn('MWGP game-data operand is not playable without RPG Maker and read as 0', spec); return 0;
   }
 }
@@ -3860,7 +5605,7 @@ export function prepareEventCommands(commands, scene) {
     console.warn('MWGP event list is not an array; skipping it', commands);
     return [];
   }
-  return commands.map(command => {
+  const prepared = commands.map(command => {
     // A null/non-object entry would break EventRunner.run the same way: warn
     // loudly and replace it with a no-op instead of throwing.
     if (!command || typeof command !== 'object') {
@@ -3906,7 +5651,10 @@ export function prepareEventCommands(commands, scene) {
       await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
     } };
     if (command.if?.item !== undefined) return { call: async state => {
-      const matches = (scene.rpgExtra?.items?.[String(command.if.item)] || 0) > 0;
+      const id = Number(command.if.item), key = String(command.if.item);
+      const owned = Number(scene.rpgExtra?.items?.[key] || 0) + Number(scene.rpgExtra?.weapons?.[key] || 0) + Number(scene.rpgExtra?.armors?.[key] || 0);
+      const equipped = (scene.rpgExtra?.party || []).reduce((n, member) => n + Object.values(scene.rpgExtra?.actors?.[String(member)]?.equips || {}).filter(e => Number(e?.id) === id).length, 0);
+      const matches = owned + equipped > 0;
       await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
     } };
     // Actor skill/state checks read the player-held actor records without
@@ -3945,6 +5693,12 @@ export function prepareEventCommands(commands, scene) {
       const equipped = spec.includeEquipped === true && Object.values(scene.rpgExtra?.actors || {}).some(record => Object.values(record?.equips || {}).some(item => String(item?.kind || 'armor') === 'armor' && Number(item?.id ?? item) === Number(spec.id)));
       await scene.runBranch(prepareEventCommands(owned || equipped ? command.then : command.else, scene));
     } };
+    if (command.if?.actorStat) return { call: async state => {
+      const { actor, stat, min } = command.if.actorStat;
+      const record = scene.actorRecord(actor);   // the record a battle or the menu would use: level and HP of a fresh actor included
+      const value = stat === 'hp' ? Number(record.hp ?? 0) : Number(record.level ?? 1);
+      await scene.runBranch(prepareEventCommands(value >= Number(min) ? command.then : command.else, scene));
+    } };
     if (command.if?.actorSkill) return { call: async state => {
       const record = scene.rpgExtra?.actors?.[String(command.if.actorSkill.actor)];
       const matches = (record?.skills || []).includes(Number(command.if.actorSkill.skill));
@@ -3959,7 +5713,7 @@ export function prepareEventCommands(commands, scene) {
       await scene.runBranch(prepareEventCommands(enemy?.hasState?.(Number(command.if.enemyState.state)) ? command.then : command.else, scene));
     } };
     if (command.if?.timer) return { call: async () => {
-      const timer = scene.rpgExtra?.timer;
+      const timer = scene.rpgExtra?.[Number(command.if.timer.id) >= 1 ? 'timer2' : 'timer'];
       const seconds = timer ? Math.ceil(timer.seconds) : 0;
       const matches = command.if.timer.atLeast ? seconds >= command.if.timer.seconds : seconds <= command.if.timer.seconds;
       await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
@@ -3987,9 +5741,11 @@ export function prepareEventCommands(commands, scene) {
     if (command.inputName) return { call: state => scene.inputName(state, command) };
     if (command.messageOptions) return { call: () => scene.setMessageOptions(command.messageOptions) };
     if (command.mapSettings) return { call: () => scene.setMapSettings(command.mapSettings) };
-    if (command.shop) return { call: () => scene.openShop(command.shop) };
+    if (command.shop) return { call: () => scene.openShop({ ...command.shop, transaction: command.shop.transaction && prepareEventCommands(command.shop.transaction, scene), noTransaction: command.shop.noTransaction && prepareEventCommands(command.shop.noTransaction, scene) }) };
+    if (command.inn) return { call: () => scene.openInn({ ...command.inn, stay: prepareEventCommands(command.inn.stay || [], scene), noStay: prepareEventCommands(command.inn.noStay || [], scene) }) };
     if (command.weather) return { call: () => scene.setWeather(command.weather) };
     if (command.gameOver) return { call: () => scene.gameOver() };
+    if (command.enemyFlee) return { call: () => scene.enemyFlee(command.enemyFlee) };
     if (command.enemyAppear) return { call: () => scene.enemyAppear(command.enemyAppear) };
     if (command.changeEnemyHp) return { call: state => scene.changeEnemyStat('changeEnemyHp', command.changeEnemyHp, state) };
     if (command.changeEnemyMp) return { call: state => scene.changeEnemyStat('changeEnemyMp', command.changeEnemyMp, state) };
@@ -4008,7 +5764,35 @@ export function prepareEventCommands(commands, scene) {
     if (command.changeActorStat) return { call: state => scene.applyActorStat(state, command.changeActorStat) };
     if (command.changeActorText) return { call: () => scene.changeActorText(command.changeActorText) };
     if (command.changeActorImages) return { call: () => scene.changeActorImages(command.changeActorImages) };
-    if (command.timer) return { call: () => scene.setTimer(command.timer) };
+    if (command.timer) return { call: state => scene.setTimer(command.timer, state) };
+    if (command.maniacZoom) return { call: state => scene.maniacZoomCommand(state, command.maniacZoom) };
+    if (command.controlAtbGauge) return { call: state => scene.controlAtbGauge(state, command.controlAtbGauge) };
+    if (command.controlBattleHook) return { call: state => scene.controlBattleHook(state, command.controlBattleHook) };
+    if (command.controlMessageHook) return { call: () => scene.controlMessageHook(command.controlMessageHook) };
+    if (command.battleOptions) return { call: () => scene.battleOptions(command.battleOptions) };
+    if (command.atbGauge) return { call: state => scene.atbGauge(state, command.atbGauge) };
+    if (command.getBattleInfo) return { call: state => scene.getBattleInfo(state, command.getBattleInfo) };
+    if (command.editPicture) return { call: state => scene.editPicture(state, command.editPicture) };
+    if (command.showStringPicture) return { call: state => scene.showStringPicture(state, command.showStringPicture) };
+    if (command.controlString) return { call: state => scene.controlString(state, command.controlString) };
+    if (command.rewriteMap) return { call: state => scene.rewriteMap(state, command.rewriteMap) };
+    if (command.cloneMapEvent) return { call: state => scene.cloneMapEvent(state, command.cloneMapEvent) };
+    if (command.pathfind) return { call: state => scene.pathfind(state, command.pathfind) };
+    if (command.keyState) return { call: state => scene.keyState(state, command.keyState) };
+    if (command.destroyMapEvent) return { call: state => scene.destroyMapEvent(state, command.destroyMapEvent) };
+    if (command.getSaveInfo) return { call: state => scene.getSaveInfo(state, command.getSaveInfo) };
+    if (command.animateVariable) return { call: state => scene.animateVariable(state, command.animateVariable) };
+    if (command.waitForMovement) return { call: state => scene.waitForMovement(state, command.waitForMovement) };
+    if (command.triggerEventAt) return { call: state => scene.triggerEventAt(state, command.triggerEventAt) };
+    if (command.getGameInfo) return { call: state => scene.getGameInfo(state, command.getGameInfo) };
+    if (command.getPictureInfo) return { call: state => scene.getPictureInfo(state, command.getPictureInfo) };
+    if (command.changePictureId) return { call: () => scene.changePictureId(command.changePictureId) };
+    if (command.saveSlot) return { call: state => scene.saveSlot(state, command.saveSlot) };
+    if (command.loadSlot) return { call: state => scene.loadSlot(state, command.loadSlot) };
+    if (command.mousePosition) return { call: state => scene.mousePosition(state, command.mousePosition) };
+    if (command.substituteTile) return { call: () => scene.substituteTile(command.substituteTile) };
+    if (command.drawTilePicture) return { call: () => scene.drawTilePicture(state, command.drawTilePicture) };
+    if (command.setSwitchIndirect) return { call: state => scene.setSwitchIndirect(state, command.setSwitchIndirect) };
     if (command.vehicleBoard) return { call: () => scene.boardVehicle() };
     if (command.playMovie) return { call: () => scene.playMovie(command.playMovie) };
     if (command.forceAction) return { call: () => scene.forceAction(command.forceAction) };
@@ -4018,6 +5802,11 @@ export function prepareEventCommands(commands, scene) {
     if (command.locationInfo) return { call: state => scene.locationInfo(state, command.locationInfo) };
     if (command.selectItem) return { call: state => scene.selectItem(state, command.selectItem) };
     if (command.enemyAnimation) return { call: () => scene.enemyAnimation(command.enemyAnimation) };
+    if (command.inlineStory) return { call: () => scene.runInlineStory(command.inlineStory) };
+    if (command.flashSprite) return { call: state => scene.flashSprite(command.flashSprite, state) };
+    if (command.cameraLock !== undefined) return { call: () => scene.setCameraLock(command.cameraLock) };
+    if (command.resetPan) return { call: () => scene.resetPan(command.resetPan) };
+    if (command.keyInput) return { call: state => scene.keyInput(state, command.keyInput) };
     if (command.haltMovement) return { call: () => scene.haltMovement() };
     if (command.abortBattle) return { call: () => scene.abortBattle() };
     if (command.enemyRecoverAll) return { call: () => scene.enemyRecoverAll(command.enemyRecoverAll) };
@@ -4035,14 +5824,20 @@ export function prepareEventCommands(commands, scene) {
     if (command.animation) return { call: () => scene.playAnimation(command.animation) };
     if (command.animationAt) return { call: () => scene.playAnimationAt(command.animationAt) };
     if (command.commonEvent !== undefined) return { call: () => scene.runCommonEvent(command.commonEvent) };
+    if (command.commonEventVar !== undefined) return { call: () => scene.runCommonEventVariable(command.commonEventVar) };
+    if (command.callEventPage) return { call: () => scene.runEventPage(command.callEventPage) };
     if (command.scroll) return { call: () => scene.presentScroll(command.scroll) };
     if (command.scrollMap) return { call: () => scene.scrollMap(command.scrollMap) };
     if (command.relocate) return { call: state => scene.relocate(state, command) };
+    if (command.simulatedAttack) return { call: state => scene.simulatedAttack(state, command.simulatedAttack) };
+    if (command.swapEvents) return { call: () => scene.swapEvents(command.swapEvents) };
+    if (command.movementAction) return { call: state => scene.movementAction(state, command.movementAction) };
     if (command.saveBgm) return { call: () => scene.saveBgm(command.saveBgm === 'both') };
     if (command.resumeBgm) return { call: () => scene.resumeBgm(command.resumeBgm === 'both') };
     if (command.me) return { call: () => scene.playMe(command.me) };
     if (command.menu === 'save') return { call: () => scene.promptSaveGame() };
     if (command.menu === 'menu') return { call: () => scene.openMenu() };
+    if (command.menu === 'load') return { call: () => scene.promptLoadGame() };
     if (command.menu) return { call: () => scene.unimplementedScene(command.menu) };
     if (command.sound) return { call: () => scene.playSound(command.sound) };
     if (command.stopSound) return { call: () => scene.stopSound() };
@@ -4068,29 +5863,17 @@ export function prepareEventCommands(commands, scene) {
     if (command.turn) return { call: () => typeof command.turn === 'object' ? scene.turnRoute(command.turn) : scene.turnPlayer(command.turn) };
     return command;
   });
+  return prepared.map((entry, index) => countExecutions(entry, commands[index]));
 }
 
-const FLOOR_AUTOTILE_TABLE = [
-  [[2,4],[1,4],[2,3],[1,3]],[[2,0],[1,4],[2,3],[1,3]],[[2,4],[3,0],[2,3],[1,3]],[[2,0],[3,0],[2,3],[1,3]],
-  [[2,4],[1,4],[2,3],[3,1]],[[2,0],[1,4],[2,3],[3,1]],[[2,4],[3,0],[2,3],[3,1]],[[2,0],[3,0],[2,3],[3,1]],
-  [[2,4],[1,4],[2,1],[1,3]],[[2,0],[1,4],[2,1],[1,3]],[[2,4],[3,0],[2,1],[1,3]],[[2,0],[3,0],[2,1],[1,3]],
-  [[2,4],[1,4],[2,1],[3,1]],[[2,0],[1,4],[2,1],[3,1]],[[2,4],[3,0],[2,1],[3,1]],[[2,0],[3,0],[2,1],[3,1]],
-  [[0,4],[1,4],[0,3],[1,3]],[[0,4],[3,0],[0,3],[1,3]],[[0,4],[1,4],[0,3],[3,1]],[[0,4],[3,0],[0,3],[3,1]],
-  [[2,2],[1,2],[2,3],[1,3]],[[2,2],[1,2],[2,3],[3,1]],[[2,2],[1,2],[2,1],[1,3]],[[2,2],[1,2],[2,1],[3,1]],
-  [[2,4],[3,4],[2,3],[3,3]],[[2,4],[3,4],[2,1],[3,3]],[[2,0],[3,4],[2,3],[3,3]],[[2,0],[3,4],[2,1],[3,3]],
-  [[2,4],[1,4],[2,5],[1,5]],[[2,0],[1,4],[2,5],[1,5]],[[2,4],[3,0],[2,5],[1,5]],[[2,0],[3,0],[2,5],[1,5]],
-  [[0,4],[3,4],[0,3],[3,3]],[[2,2],[1,2],[2,5],[1,5]],[[0,2],[1,2],[0,3],[1,3]],[[0,2],[1,2],[0,3],[3,1]],
-  [[2,2],[3,2],[2,3],[3,3]],[[2,2],[3,2],[2,1],[3,3]],[[2,4],[3,4],[2,5],[3,5]],[[2,0],[3,4],[2,5],[3,5]],
-  [[0,4],[1,4],[0,5],[1,5]],[[0,4],[3,0],[0,5],[1,5]],[[0,2],[3,2],[0,3],[3,3]],[[0,2],[1,2],[0,5],[1,5]],
-  [[0,4],[3,4],[0,5],[3,5]],[[2,2],[3,2],[2,5],[3,5]],[[0,2],[3,2],[0,5],[3,5]],[[0,0],[1,0],[0,1],[1,1]]
-];
-
-const WALL_AUTOTILE_TABLE = [
-  [[2,2],[1,2],[2,1],[1,1]],[[0,2],[1,2],[0,1],[1,1]],[[2,0],[1,0],[2,1],[1,1]],[[0,0],[1,0],[0,1],[1,1]],
-  [[2,2],[3,2],[2,1],[3,1]],[[0,2],[3,2],[0,1],[3,1]],[[2,0],[3,0],[2,1],[3,1]],[[0,0],[3,0],[0,1],[3,1]],
-  [[2,2],[1,2],[2,3],[1,3]],[[0,2],[1,2],[0,3],[1,3]],[[2,0],[1,0],[2,3],[1,3]],[[0,0],[1,0],[0,3],[1,3]],
-  [[2,2],[3,2],[2,3],[3,3]],[[0,2],[3,2],[0,3],[3,3]],[[2,0],[3,0],[2,3],[3,3]],[[0,0],[3,0],[0,3],[3,3]]
-];
+// Evidence of use: when a test page sets globalThis.__MWGP_EXEC__ = {}, every command the player runs through one of its own handlers adds 1 under
+// its vocabulary key (tools/exec-evidence.mjs reads it). Commands that pass straight to mwg's EventRunner are not wrapped. Without the object nothing changes.
+function countExecutions(entry, command) {
+  if (!entry || entry === command || typeof entry.call !== 'function' || !command || typeof command !== 'object') return entry;
+  const key = Object.keys(command)[0];
+  if (!key) return entry;
+  return { ...entry, call(...args) { const stats = globalThis.__MWGP_EXEC__; if (stats) stats[key] = (stats[key] || 0) + 1; return entry.call.apply(this, args); } };
+}
 
 // Only four shapes exist; higher A1 waterfall shapes sample no table and the
 // engine leaves those quadrants transparent. Copied from rpg_core.js.

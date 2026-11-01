@@ -8,8 +8,22 @@
 //   param 2 atk   = atk (weapon)     param 6 agi = agi
 //   param 3 def   = pdef             param 7 luk = dex
 // Skill damage is written out as the XP formula (power + atk*atk_f%, minus the defence factors, scaled by the stat
-// factors) so the runner needs no XP-specific code. The runner's own attack/guard skills and guard state get spare ids
-// (`system.battleIds`) because XP's own records already use ids 1 and 2.
+// factors) so the runner needs no XP-specific code. Every step of XP's `Game_Battler#skill_effect` runs in Ruby
+// Integers (`/` floors), so each division below is wrapped in `Math.floor` — a plain JS division would keep the
+// fraction and add a point Ruby never deals. The runner's own attack/guard skills and guard state get spare ids
+// (`system.battleIds`) because XP's own records already use ids 1 and 2. Those spare records stand in for XP's own
+// *basic actions* — attack is `Game_Battler#attack_effect` code, guard/escape/wait are `Game_BattleAction#basic`
+// values 1/2/3 — which the engine implements in Ruby and no table holds, so they are engine behaviour rather than
+// converted game data. Their numbers live here, once, and are covered by `npm test`.
+//
+// What the spare attack record can and cannot express (verified against the shipped `Game_Battler#attack_effect`):
+//   atk = [attacker.atk - self.pdef / 2, 0].max; damage = atk * (20 + attacker.str) / 20   -> the formula below
+//   element correction uses the *best* rate of the attacker's element set (max, not a product)
+//   critical: rand(100) < 4 * attacker.dex / self.agi, then damage *= 2                     -> not expressible
+//   guard: damage /= 2 while the target guards                                             -> the runner halves too
+//   dispersion: amp = max(|damage| * 15 / 100, 1), damage += rand(amp+1) + rand(amp+1) - amp -> variance 15
+// The critical rule needs XP's own dex/agi odds and a x2 factor; MV's `critical` flag uses a x3 multiplier and the
+// CRI/CEV traits, so the record stays `critical: false` and XP attack crits are a known gap rather than a wrong roll.
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -54,14 +68,15 @@ function skillFormula(skill) {
   const factor = name => numberOrZero(field(skill, name, 0));
   const power = numberOrZero(field(skill, 'power', 0));
   if (power === 0 && !factor('atk_f')) return { formula: '0', type: 0 };
+  const floor = text => `Math.floor(${text})`;
   const stats = ['str', 'dex', 'agi', 'int'].map(name => [name, factor(`${name}_f`)]).filter(([, value]) => value)
-    .map(([name, value]) => `${name === 'str' ? 'a.param(8)' : name === 'dex' ? 'a.luk' : name === 'agi' ? 'a.agi' : 'a.mat'} * ${value} / 100`);
-  const defence = [factor('pdef_f') ? `b.def * ${factor('pdef_f')} / 200` : '', factor('mdef_f') ? `b.mdf * ${factor('mdef_f')} / 200` : ''].filter(Boolean);
-  let text = `(${Math.abs(power)}${factor('atk_f') ? ` + a.atk * ${factor('atk_f')} / 100` : ''}`;
+    .map(([name, value]) => floor(`${name === 'str' ? 'a.param(8)' : name === 'dex' ? 'a.luk' : name === 'agi' ? 'a.agi' : 'a.mat'} * ${value} / 100`));
+  const defence = [factor('pdef_f') ? floor(`b.def * ${factor('pdef_f')} / 200`) : '', factor('mdef_f') ? floor(`b.mdf * ${factor('mdef_f')} / 200`) : ''].filter(Boolean);
+  let text = `(${Math.abs(power)}${factor('atk_f') ? ` + ${floor(`a.atk * ${factor('atk_f')} / 100`)}` : ''}`;
   if (power > 0 && defence.length) text += ` - (${defence.join(' + ')})`;
   text += ')';
   if (power > 0) text = `Math.max(${text}, 0)`;
-  return { formula: `${text} * (20 + ${stats.length ? stats.join(' + ') : '0'}) / 20`, type: power < 0 ? 3 : 1 };
+  return { formula: floor(`${text} * (20 + ${stats.length ? stats.join(' + ') : '0'}) / 20`), type: power < 0 ? 3 : 1 };
 }
 
 function convertSkill(skill, spares) {
@@ -243,7 +258,12 @@ export async function convertRgssDatabase(dataDir, decodeMarshal, { system, conv
   const battleIds = { attackSkill: skills.length, guardSkill: skills.length + 1, escapeSkill: skills.length + 2, waitSkill: skills.length + 3, guardState: states.length };
 
   const database = { skills: skills.map(skill => skill && convertSkill(skill)), states: states.map(state => state && convertState(state)), battleIds };
-  database.skills[battleIds.attackSkill] = { id: battleIds.attackSkill, name: 'Attack', stypeId: 0, scope: 1, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 1, animationId: -1, damage: { type: 1, elementId: -1, formula: 'Math.max(a.atk - b.def / 2, 0) * (20 + a.param(8)) / 20', variance: 15, critical: false }, effects: [], message1: '', message2: '', note: '' };
+  // XP's built-in Attack (Game_Battler#attack_effect, verified against the shipped script):
+  //   atk = [attacker.atk - self.pdef / 2, 0].max
+  //   damage = atk * (20 + attacker.str) / 20          (Ruby Integers: both divisions floor)
+  //   dispersion: amp = max(|damage| * 15 / 100, 1)    -> variance 15, the engine's own number
+  //   critical: 4 * attacker.dex / self.agi percent, damage x2 (see the header note: a known gap)
+  database.skills[battleIds.attackSkill] = { id: battleIds.attackSkill, name: 'Attack', stypeId: 0, scope: 1, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 1, animationId: -1, damage: { type: 1, elementId: -1, formula: 'Math.floor(Math.max(a.atk - Math.floor(b.def / 2), 0) * (20 + a.param(8)) / 20)', variance: 15, critical: false }, effects: [], message1: '', message2: '', note: '' };
   database.skills[battleIds.guardSkill] = { id: battleIds.guardSkill, name: 'Guard', stypeId: 0, scope: 11, occasion: 1, mpCost: 0, tpCost: 0, speed: 2000, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [], message1: '', message2: '', note: '' };
   database.skills[battleIds.escapeSkill] = { id: battleIds.escapeSkill, name: 'Escape', stypeId: 0, scope: 11, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [{ code: 41, dataId: 0, value1: 0, value2: 0 }], message1: '', message2: '', note: '' };
   database.skills[battleIds.waitSkill] = { id: battleIds.waitSkill, name: 'Wait', stypeId: 0, scope: 0, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [], message1: '', message2: '', note: '' };
@@ -336,6 +356,10 @@ export function convertAceDatabaseTables(tables, { system, convertTroopCommands 
   });
   const database = { battleIds };
   database.skills = skills.map(skill => skill && { ...aceBase(skill), ...usable(skill), stypeId: numberOrZero(field(skill, 'stype_id', 1)), mpCost: numberOrZero(field(skill, 'mp_cost', 0)), tpCost: numberOrZero(field(skill, 'tp_cost', 0)), message1: String(field(skill, 'message1', '')), message2: String(field(skill, 'message2', '')) });
+  // Ace's engine attacks with `$data_skills[attack_skill_id]` (1) and guards with skill 2, so a project that ships
+  // both needs no spare record at all. When one is missing (a stripped database), the stand-in is the *default*
+  // Attack of a new Ace project — `a.atk * 4 - b.def * 2`, variance 20, critical on — which is what the engine would
+  // have run; Escape and Wait have no data record in Ace and always get a spare id.
   if (!skills[1]) database.skills[battleIds.attackSkill] = { id: battleIds.attackSkill, name: 'Attack', stypeId: 0, scope: 1, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 1, animationId: -1, damage: { type: 1, elementId: -1, formula: 'a.atk * 4 - b.def * 2', variance: 20, critical: true }, effects: [], message1: '', message2: '', note: '' };
   if (!skills[2]) database.skills[battleIds.guardSkill] = { id: battleIds.guardSkill, name: 'Guard', stypeId: 0, scope: 11, occasion: 1, mpCost: 0, tpCost: 0, speed: 2000, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [], message1: '', message2: '', note: '' };
   database.skills[battleIds.escapeSkill] = { id: battleIds.escapeSkill, name: 'Escape', stypeId: 0, scope: 11, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [{ code: 41, dataId: 0, value1: 0, value2: 0 }], message1: '', message2: '', note: '' };

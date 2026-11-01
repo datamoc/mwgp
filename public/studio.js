@@ -320,7 +320,7 @@ function setupToolbar() {
     const id = Math.max(0, ...(project.maps || []).map(m => Number(m.id) || 0)) + 1;
     const tilesetId = (project.tilesets || []).findIndex(Boolean) || 1;
     // mirror of skeletonMap() in src/studio-manifest.js: same shape the converter publishes
-    const map = { id, info: { name, width, height }, tilesetId,
+    const map = { id, info: { name, width, height }, tilesetId, scrollType: 0,
       data: { width, height, tilesetId, displayName: name, events: [], data: new Array(width * height * 6).fill(0) },
       mwgEvents: [] };
     (project.maps ??= []).push(map);
@@ -454,6 +454,30 @@ function selectMap(mapId) {
   populateMapList(document.querySelector('#map-search').value);
   updateEventInspector();
   drawCanvas();
+
+  // Map Settings Panel
+  let mapSettingsPanel = document.querySelector('#map-settings-panel');
+  if (!mapSettingsPanel) {
+    mapSettingsPanel = document.createElement('div');
+    mapSettingsPanel.id = 'map-settings-panel';
+    mapSettingsPanel.style.padding = '10px';
+    mapSettingsPanel.style.borderTop = '1px solid #ccc';
+    document.querySelector('#map-header').appendChild(mapSettingsPanel);
+  }
+  mapSettingsPanel.innerHTML = `
+    <label for='map-scroll-type'>${t('scroll_type_label')}:</label>
+    <select id='map-scroll-type'>
+      <option value='0'>${t('scroll_type_none')}</option>
+      <option value='1'>${t('scroll_type_horizontal')}</option>
+      <option value='2'>${t('scroll_type_vertical')}</option>
+      <option value='3'>${t('scroll_type_both')}</option>
+    </select>
+  `;
+  document.querySelector('#map-scroll-type').value = activeMap.scrollType || 0;
+  document.querySelector('#map-scroll-type').onchange = () => {
+    activeMap.scrollType = Number(document.querySelector('#map-scroll-type').value);
+    markModified(activeMap, `map:${activeMap.id}`);
+  };
 }
 
 // --- Canvas Rendering & Interaction ---

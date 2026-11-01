@@ -45,6 +45,7 @@ export async function runMenu({ database, records, party, items, weapons, armors
   // ---- using an item or skill on party members ---------------------------------------------------
   const targetsFor = async (user, thing) => {
     const scope = Number(thing.scope);
+    if (scope === 0) return [];
     // The caster is one instance everywhere (a fresh battler for the same actor would overwrite its MP/HP on sync).
     const all = members().map(actor => (actor.actorId === user.actorId ? user : actor));
     if (scope === 8) return all.filter(actor => !actor.dead);
@@ -68,10 +69,12 @@ export async function runMenu({ database, records, party, items, weapons, armors
   const applyThing = async (user, thing, targets, { consume } = {}) => {
     const log = [format('%1 uses %2!', user.name, thing.name)];
     for (const target of targets) applyTo(user, target, thing, log);
-    if (log.length === 1) log.push(format(message('actionFailure'), targets[0]?.name || user.name));
+    const commonEvents = [...new Set((thing.effects || []).filter(effect => effect?.code === 44 && Number(effect.dataId) > 0).map(effect => Number(effect.dataId)))];
+    if (log.length === 1 && !commonEvents.length) log.push(format(message('actionFailure'), targets[0]?.name || user.name));
     sync(user); for (const target of targets) sync(target);
     consume?.();
     await say(log);
+    for (const eventId of commonEvents) await hooks.commonEvent?.(eventId);
   };
 
   // ---- screens ----------------------------------------------------------------------------------
@@ -88,7 +91,8 @@ export async function runMenu({ database, records, party, items, weapons, armors
       if (![0, 2].includes(Number(item.occasion))) { await say([item.name, item.description || '']); continue; }
       const user = members().find(actor => !actor.dead) || members()[0];
       const targets = await targetsFor(user, item);
-      if (!targets || !targets.length) continue;
+      const hasCommonEvent = (item.effects || []).some(effect => effect?.code === 44 && Number(effect.dataId) > 0);
+      if (!targets || (!targets.length && !hasCommonEvent)) continue;
       await applyThing(user, item, targets, { consume: () => { if (item.consumable !== false) { items[entry.id] -= 1; if (items[entry.id] <= 0) delete items[entry.id]; } } });
     }
   };
@@ -105,7 +109,8 @@ export async function runMenu({ database, records, party, items, weapons, armors
       if (!entry) return;
       if (owner.mp < Number(entry.skill.mpCost || 0)) { await say([`${owner.name}: ${basic(4)}?`]); continue; }
       const targets = await targetsFor(owner, entry.skill);
-      if (!targets || !targets.length) continue;
+      const hasCommonEvent = (entry.skill.effects || []).some(effect => effect?.code === 44 && Number(effect.dataId) > 0);
+      if (!targets || (!targets.length && !hasCommonEvent)) continue;
       owner.mp -= Number(entry.skill.mpCost || 0);
       await applyThing(owner, entry.skill, targets);
     }

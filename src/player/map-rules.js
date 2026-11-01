@@ -77,8 +77,16 @@ export function rollFirstStrike({ preemptive, surprise }, random) {
 }
 
 // Game_Follower.chaseCharacter on the grid: one cell toward the target, along x first, or null when already on it.
-export function followerStep(own, target) {
-  const dx = target.x - own.x, dy = target.y - own.y;
+export function followerStep(own, target, map = {}) {
+  let dx = target.x - own.x, dy = target.y - own.y;
+  if (map.loopX && map.width > 0) {
+    if (dx > map.width / 2) dx -= map.width;
+    else if (dx < -map.width / 2) dx += map.width;
+  }
+  if (map.loopY && map.height > 0) {
+    if (dy > map.height / 2) dy -= map.height;
+    else if (dy < -map.height / 2) dy += map.height;
+  }
   if (dx === 0 && dy === 0) return null;
   if (dx !== 0) return { dx: Math.sign(dx), dy: 0 };
   return { dx: 0, dy: Math.sign(dy) };

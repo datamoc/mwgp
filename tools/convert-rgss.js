@@ -178,7 +178,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       recordFallback(unsupportedOperandFallbacks, `122:${kind}`, context.mapId, context.eventId);
       return range(() => ({ unsupported: { code: 122, kind } }));
     }
-    return range(id => ({ modifyVariable: { target: id, operation: operationName, operand: { gameData } } }));
+    return range(id => ({ modifyVariable: { target: id, operation: operationName, operand: { gameData }, semantics: 'ruby' } }));
   }
   function selfSwitchKey(mapId, eventId, ch) {
     return `self:${mapId}:${eventId}:${ch}`;
@@ -290,6 +290,12 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       else if (code === 14) steps.push({ jump: { dx: Number(parameters?.[0] || 0), dy: Number(parameters?.[1] || 0) } });
       else if (turn) steps.push({ turn });
       else if (code === 15) steps.push({ wait: Number(parameters?.[0] || 0) / FRAME_DIVISOR });
+      else if (code === 41 && parameters?.[0]) {
+        const name = String(parameters[0]);
+        characterNames.add(name);
+        steps.push({ routeImage: { target: `event:${eventId}`, image: { name, index: Number(parameters[1] || 0), direction: 2, pattern: 1 } } });
+      }
+      else if (code === 45 && parameters?.[0]) steps.push({ script: convertScript(String(parameters[0]), 'call') });
       else if (code !== 0) console.warn(`MWGP convert: custom movement route step ${code} of map ${mapId} event ${eventId} has no converted equivalent and is skipped`);
     }
     return steps.length ? { target: `event:${eventId}`, steps, repeat: field(unwrapped, 'repeat', true) !== false, skippable: field(unwrapped, 'skippable', false) === true } : null;
@@ -445,7 +451,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
         // (verified: 638/638 routes in the Pokemon Void corpus). VX renumbered
         // the pair to 205/505 with the same positions.
         if ((command.code === 209 && !isVxLike) || (command.code === 205 && isVxLike)) {
-          const moved = convertRoute(command.parameters?.[0], unwrap(command.parameters?.[1]));
+          const moved = convertRoute(command.parameters?.[0], unwrap(command.parameters?.[1]), mapId, eventId);
           if (moved.length) result.push(...moved);
           index++;
           const continuation = isVxLike ? 505 : 509;
@@ -520,17 +526,15 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     }
   }
 
-  // Routes targeting the player (-1) or the running event itself (0) execute as
-  // player movement: the player has no per-event movers, so an event's own route
-  // visibly moves the player instead — an approximation. Other targets are
-  // dropped. Step codes are RGSS's Game_Character ROUTE_* constants, the same
-  // numbering MV kept (turns 16-19, wait 15, jump 14 all confirmed in the XP
-  // corpus). Through and transparency steps are retained; speed/frequency and
-  // image/blend steps (29-36, 41, 43) have no player-side equivalent and stay
-  // dropped, keeping routes partial.
-  function convertRoute(target, route) {
-    if (target !== -1 && target !== 0) return [];
+  // RGSS route step numbering matches MV. Route scheduling, images, blending,
+  // and some turn variants remain partial, but preserve supported targets and steps.
+  function convertRoute(target, route, mapId, eventId) {
+    const id = Number(target);
+    const routeTarget = id === -1 ? 'player' : id === 0 ? (eventId != null ? `event:${eventId}` : 'self') : id > 0 ? `event:${id}` : null;
+    if (!routeTarget) return [unsupportedCommand(isVxLike ? 205 : 209, 2, mapId, eventId)];
     const commands = [];
+    const repeatableSteps = [];
+    let routeOnly = true;
     for (const item of field(route, 'list', [])) {
       const step = { code: field(item, 'code', 0), parameters: field(item, 'parameters', []) };
       const movement = {
@@ -538,37 +542,68 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
         5: { dx: -1, dy: 1 }, 6: { dx: 1, dy: 1 }, 7: { dx: -1, dy: -1 }, 8: { dx: 1, dy: -1 },
         9: { random: true }, 12: { forward: true }, 13: { backward: true }
       }[step.code];
-      // 10/11 (toward/away from player) are degenerate for a player target.
+      const relative = { 10: { toward: true }, 11: { away: true } }[step.code];
       const jump = step.code === 14 ? { jump: { dx: Number(step.parameters?.[0] || 0), dy: Number(step.parameters?.[1] || 0) } } : null;
       const turn = {
         16: 'down', 17: 'left', 18: 'right', 19: 'up', 20: 'right90', 21: 'left90',
         22: 'around', 23: 'random', 24: 'random', 25: 'toward', 26: 'away'
       }[step.code];
-      if (movement) commands.push({ move: { target: 'player', steps: [movement] } });
-      else if (jump) commands.push({ move: { target: 'player', steps: [jump] } });
-      else if (turn) commands.push({ turn });
-      else if (step.code === 15) commands.push({ wait: Number(step.parameters?.[0] || 0) / FRAME_DIVISOR });
+      if (movement || jump || relative) {
+        const move = movement || jump || relative;
+        commands.push({ move: { target: routeTarget, steps: [move] } });
+        repeatableSteps.push(move);
+      } else if (turn) {
+        commands.push(routeTarget === 'player' ? { turn } : { turn: { target: routeTarget, direction: turn } });
+        repeatableSteps.push({ turn });
+      } else if (step.code === 15) {
+        const wait = { wait: Number(step.parameters?.[0] || 0) / FRAME_DIVISOR };
+        commands.push(wait);
+        repeatableSteps.push(wait);
+      }
       else if (step.code === 27 || step.code === 28) commands.push({ setSwitch: String(step.parameters?.[0] ?? 0), value: step.code === 27 });
-      else if (step.code === 37 || step.code === 38) commands.push({ routeThrough: { target: 'player', value: step.code === 37 } });
+      else if (step.code >= 29 && step.code <= 36) {
+        const option = { 29: 'speed', 30: 'frequency', 31: 'walkAnimation', 32: 'walkAnimation', 33: 'stepAnimation', 34: 'stepAnimation', 35: 'directionFix', 36: 'directionFix' }[step.code];
+        const value = step.code <= 30 ? Number(step.parameters?.[0] || 0) : ![32, 34, 36].includes(step.code);
+        commands.push({ routeOption: { target: routeTarget, option, value } });
+      }
+      else if (step.code === 37 || step.code === 38) commands.push({ routeThrough: { target: routeTarget, value: step.code === 37 } });
       else if (step.code === 39 || step.code === 40 || step.code === 42) {
         const value = step.code === 42
           ? Math.max(0, Math.min(1, Number(step.parameters?.[0] ?? 255) / 255))
           : step.code === 39;
-        commands.push({ setTransparent: value });
+        commands.push({ setTransparent: routeTarget === 'player' ? value : { target: routeTarget, value } });
+      }
+      else if (step.code === 41 && step.parameters?.[0]) {
+        const image = { name: String(step.parameters[0]), index: Number(step.parameters[1] || 0), direction: 2, pattern: 1 };
+        characterNames.add(image.name);
+        commands.push({ routeImage: { target: routeTarget, image } });
       }
       else if (step.code === 44) {
-        const se = step.parameters?.[0];
-        const audio = unwrap(se);
-        if (audio?.name) commands.push({ sound: { name: audio.name, volume: Number(audio.volume ?? 90), pitch: Number(audio.pitch ?? 100), pan: Number(audio.pan || 0) } });
-      } else if (step.code === 45 && step.parameters?.[0]) commands.push({ script: String(step.parameters[0]) });
+        const audio = audioParams(step.parameters?.[0]);
+        if (audio) commands.push({ sound: audio });
+      } else if (step.code === 45 && step.parameters?.[0]) {
+        const ruby = String(step.parameters[0]);
+        const script = convertScript(ruby, 'call');
+        commands.push({ script: ruby, ...(script.js !== undefined ? { js: script.js } : { error: script.error }) });
+        repeatableSteps.push({ script });
+      }
+      else if (step.code !== 0) commands.push(unsupportedCommand(isVxLike ? 205 : 209, Number(step.code), mapId, eventId));
+      if (step.code >= 27 && (step.code !== 45 || !step.parameters?.[0])) routeOnly = false;
+    }
+    if (field(route, 'repeat', false) === true) {
+      if (routeOnly && repeatableSteps.length) return [{ move: { target: routeTarget, steps: repeatableSteps, repeat: true,
+        skippable: field(route, 'skippable', false) === true, wait: isVxLike && field(route, 'wait', false) === true } }];
+      // Repeating mixed routes need a runner that can repeat side effects too.
+      commands.push(unsupportedCommand(isVxLike ? 205 : 209, 99, mapId, eventId));
     }
     return commands;
   }
 
   function audioParams(entry) {
     const audio = unwrap(entry);
-    if (!audio?.name) return null;
-    return { name: audio.name, volume: Number(audio.volume ?? 90), pitch: Number(audio.pitch ?? 100), pan: Number(audio.pan || 0) };
+    const name = audio?.['@name'] ?? audio?.name;
+    if (!name) return null;
+    return { name, volume: Number(audio['@volume'] ?? audio.volume ?? 90), pitch: Number(audio['@pitch'] ?? audio.pitch ?? 100), pan: Number(audio['@pan'] ?? audio.pan ?? 0) };
   }
 
   function convertCommand(command, context = {}) {
@@ -578,6 +613,12 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     // reach XP's 202 relocate case, not VX's 202 vehicle case above).
     if (isVxLike) {
       const vp = command.parameters || [];
+      // VX and Ace use the same parameters for these commands as MV.
+      if (command.code === 124) return [{ timer: Number(vp[0] || 0) === 0 ? { start: Number(vp[1] || 0) } : { stop: true } }];
+      if (command.code === 132 || command.code === 133) return [{ systemFlag: { key: command.code === 132 ? 'battleBgm' : 'victoryMe', value: audioParams(vp[0]) } }];
+      if (command.code >= 134 && command.code <= 136) return [{ systemFlag: { key: { 134: 'saveAccess', 135: 'menuAccess', 136: 'encounterAccess' }[command.code], value: Number(vp[0] || 0) !== 0 } }];
+      if (command.code === 211) return [{ setTransparent: Number(vp[0] || 0) === 0 }];
+      if (command.code === 233) return [{ rotatePicture: { id: Number(vp[0] || 0), speed: Number(vp[1] || 0) } }];
       // 202 is Set Vehicle Location [vehicle, designation, map, x, y] (XP's
       // 202 is Set Event Location): same shape MV's 202 produces.
       if (command.code === 202) {
@@ -599,6 +640,86 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       // 214 is Erase Event (XP's 116): explicit case, not a remap, because the
       // XP 116 case below is engine-gated.
       if (command.code === 214) return [{ eraseEvent: true }];
+      // Actor, enemy and system commands. Ace's layouts are MV's (iterate_actor_var: [scope, actor, ...], scope
+      // 0 fixed / 1 variable); VX addresses the actor as one id with 0 = the entire party (iterate_actor_id).
+      // Both are read from the shipped Game_Interpreter (references/xp-vx-vxace/scripts-standard-documentation.zip).
+      const code = Number(command.code);
+      const amountOf = (type, value) => (Number(type || 0) === 0 ? Number(value || 0) : { variable: String(value ?? 0) });
+      // Splits a VX/Ace parameter list into the MV-shaped target ({scope, actor}) and the rest.
+      // MV scope: 0 entire party, 1 a given actor, 2 an actor held in a variable.
+      const actorTarget = () => {
+        if (isAce) return { scope: Number(vp[0] || 0) === 0 ? (Number(vp[1] || 0) === 0 ? 0 : 1) : 2, actor: Number(vp[1] || 0), rest: vp.slice(2) };
+        return { scope: Number(vp[0] || 0) === 0 ? 0 : 1, actor: Number(vp[0] || 0), rest: vp.slice(1) };
+      };
+      if (code === 311 || code === 312 || code === 315 || code === 316) {
+        const { scope, actor, rest } = actorTarget();
+        const [operation, operandType, operand, flag] = rest;
+        const amount = amountOf(operandType, operand);
+        const sign = Number(operation || 0) === 0 ? 1 : -1;
+        if (code === 311) return [{ changeHp: { scope, actor, amount, sign, allowDeath: flag === true } }];
+        if (code === 316) return [{ changeLevel: { scope, actor, amount, sign, show: flag === true } }];
+        return [{ changeActorStat: { stat: code === 312 ? 'mp' : 'exp', scope, actor, amount, sign, ...(code === 315 ? { show: flag === true } : {}) } }];
+      }
+      if (code === 313) {
+        const { scope, actor, rest } = actorTarget();
+        return [{ changeState: { scope, actor, add: Number(rest[0] || 0) === 0, state: Number(rest[1] || 0) } }];
+      }
+      if (code === 314) {
+        const { scope, actor } = actorTarget();
+        return [{ recoverAll: { scope, actor } }];
+      }
+      if (code === 317) {
+        // VX: [actor, param (0 mhp, 1 mmp, 2 atk, 3 def, 4 spi, 5 agi), op, type, value]; Ace: [scope, actor, param (0-7), ...].
+        // VX parameters land on MV's ids (mhp 0, mmp 1, atk 2, def 3, mat 4 and mdf 5 for spirit, agi 6).
+        if (isAce) {
+          const { scope, actor, rest } = actorTarget();
+          const [param, operation, operandType, operand] = rest;
+          return [{ changeActorStat: { stat: 'param', scope, actor, amount: amountOf(operandType, operand), sign: Number(operation || 0) === 0 ? 1 : -1, param: Number(param || 0) } }];
+        }
+        const [actor, param, operation, operandType, operand] = vp;
+        const sign = Number(operation || 0) === 0 ? 1 : -1;
+        const amount = amountOf(operandType, operand);
+        const ids = Number(param) === 4 ? [4, 5] : [[0, 1, 2, 3, 4, 6][Number(param)] ?? 0];
+        return ids.map((id) => ({ changeActorStat: { stat: 'param', scope: 1, actor: Number(actor || 0), amount, sign, param: id } }));
+      }
+      if (code === 318) {
+        const { scope, actor, rest } = actorTarget();
+        return [{ changeSkill: { scope, actor, learn: Number(rest[0] || 0) === 0, skill: Number(rest[1] || 0) } }];
+      }
+      if (code === 319) return [{ changeEquipment: { actor: Number(vp[0] || 0), slot: Number(vp[1] || 0), item: Number(vp[2] || 0) } }];
+      if (code === 320) return [{ changeActorText: { actor: Number(vp[0] || 0), field: 'name', text: String(vp[1] ?? '') } }];
+      if (code === 324 && isAce) return [{ changeActorText: { actor: Number(vp[0] || 0), field: 'nickname', text: String(vp[1] ?? '') } }];
+      if (code === 321) return [{ changeClass: { actor: Number(vp[0] || 0), classId: Number(vp[1] || 0), keepExp: false } }];
+      if (code === 322) {
+        const [actor, characterName, characterIndex, faceName, faceIndex] = vp;
+        return [{ changeActorImages: { actor: Number(actor || 0), characterName: String(characterName || ''), characterIndex: Number(characterIndex || 0), faceName: String(faceName || ''), faceIndex: Number(faceIndex || 0), battlerName: '' } }];
+      }
+      if (code === 323) return [{ systemFlag: { key: `vehicleImage:${Number(vp[0] || 0)}`, value: { name: String(vp[1] || ''), index: Number(vp[2] || 0) } } }];
+      if (code === 206) return [{ vehicleBoard: true }];
+      if (code === 331 || code === 332) {
+        const [index, operation, operandType, operand, allowDeath] = vp;
+        const amount = amountOf(operandType, operand);
+        return [{ [code === 331 ? 'changeEnemyHp' : 'changeEnemyMp']: { index: Number(index ?? 0), amount, sign: Number(operation || 0) === 0 ? 1 : -1, ...(code === 331 ? { allowDeath: allowDeath === true } : {}) } }];
+      }
+      if (code === 333) return [{ changeEnemyState: { index: Number(vp[0] ?? 0), add: Number(vp[1] || 0) === 0, state: Number(vp[2] || 0) } }];
+      if (code === 334) return [{ enemyRecoverAll: { index: Number(vp[0] ?? 0) } }];
+      if (code === 335) return [{ enemyAppear: { index: Number(vp[0] || 0) } }];
+      if (code === 336) return [{ enemyTransform: { index: Number(vp[0] ?? 0), enemyId: Number(vp[1] || 0) } }];
+      if (code === 337) return [{ enemyAnimation: { index: Number(vp[0] ?? 0), animation: Number(vp[1] || 0) } }];
+      if (code === 339) {
+        // Ace: [kind, index, skill, target]; VX: [kind, index, action kind (0 basic, 1 skill), id, target]. A basic
+        // action (attack, guard, escape, wait) is not a skill id, so it stays a loud marker.
+        const [kind, subject] = vp;
+        const skill = isAce ? vp[2] : Number(vp[2]) === 1 ? vp[3] : null;
+        const target = isAce ? vp[3] : vp[4];
+        if (skill == null) return [unsupportedCommand(code, Number(vp[3] ?? 0), context.mapId, context.eventId)];
+        return [{ forceAction: { subjectKind: Number(kind || 0) === 0 ? 'enemy' : 'actor', subject: Number(subject || 0), skill: Number(skill || 0), target: Number(target ?? -2) } }];
+      }
+      if (code === 340) return [{ abortBattle: true }];
+      if (code === 351) return [{ menu: 'menu' }];
+      if (code === 352) return [{ menu: 'save' }];
+      if (code === 353) return [{ gameOver: true }];
+      if (code === 354) return [{ returnToTitle: true }];
       const remapped = vxRemap(command.code);
       if (remapped != null) command = { ...command, code: remapped };
     }
@@ -672,14 +793,14 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       }
       return Array.from({ length: last - first + 1 }, (_, offset) => {
         const id = String(first + offset);
-        if (operandType === 1) return operation === 0 ? { copyVariable: id, variable: String(p[4]) } : null;
+        if (operandType === 1 && operation === 0) return { copyVariable: id, variable: String(p[4]) };
         const amount = operandType === 2
           ? { random: [Number(p[4] || 0), Number(p[5] || 0)] }
           : { value: Number(p[4] || 0) };
         if (operation === 0) return operandType === 0 ? { setVariable: id, value: amount.value } : { copyVariable: id, ...amount };
         if (operation === 1 && operandType === 0) return { addVariable: id, amount: amount.value };
         if (operation === 2 && operandType === 0) return { addVariable: id, amount: -amount.value };
-        if (operation >= 1 && operation <= 5) return { modifyVariable: { target: id, operation: ['add', 'subtract', 'multiply', 'divide', 'modulo'][operation - 1], operand: operandType === 1 ? { variable: String(p[4]) } : amount } };
+        if (operation >= 1 && operation <= 5) return { modifyVariable: { target: id, operation: ['add', 'subtract', 'multiply', 'divide', 'modulo'][operation - 1], operand: operandType === 1 ? { variable: String(p[4]) } : amount, semantics: 'ruby' } };
         return null;
       }).filter(Boolean);
     }
@@ -730,7 +851,16 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       const [direction, distance, speed] = p;
       return [{ scrollMap: { direction: Number(direction || 2), distance: Number(distance || 0), speed: Number(speed ?? 4) } }];
     }
-    // 103 and 104 are handled above. 205 is the fog tone change and remains
+    // XP 233 Rotate Picture [number, speed] and 236 Set Weather Effects [type (0 none, 1 rain, 2 storm, 3 snow), power,
+    // duration in frames at XP's 40 fps]: the same player commands the VX/Ace branch above produces.
+    if (command.code === 233 && !isVxLike) return [{ rotatePicture: { id: Number(p[0] || 0), speed: Number(p[1] || 0) } }];
+    if (command.code === 236 && !isVxLike) return [{ weather: { type: vxWeatherType(p[0]), power: Number(p[1] || 0), duration: Number(p[2] || 0) / 40, wait: false } }];
+    // XP 205 Change Fog Color Tone [Tone(red, green, blue, gray), duration in frames]: the player tints the fog layer.
+    if (command.code === 205 && !isVxLike) {
+      const tone = Array.isArray(p[0]) ? p[0] : [p[0]?.red, p[0]?.green, p[0]?.blue, p[0]?.gray];
+      return [{ mapSettings: { kind: 'fogTone', tone: [0, 1, 2, 3].map(index => Number(tone[index] || 0)), duration: Number(p[1] || 0) / 40 } }];
+    }
+    // 103 and 104 are handled above. 205 was the fog tone change and remained
     // partial until the fog filter can accept an XP tone object. 233 (Rotate
     // Picture) has no vocabulary entry either.
     // 212/213 (animation/balloon) and 214-216 have no handler in
@@ -776,8 +906,9 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       // designation has no MWGP shape and stays a loud marker.
       if (!p[1]) return [];
       if (Number(p[3] || 0) !== 0) return [unsupportedCommand(Number(command.code), Number(p[3]), context.mapId, context.eventId)];
-      return [{ picture: { id: Number(p[0]), name: p[1], origin: Number(p[2] || 0), x: Number(p[4] || 0), y: Number(p[5] || 0), scaleX: Number(p[6] ?? 100), scaleY: Number(p[7] ?? 100), opacity: Number(p[8] ?? 255) } }];
+      return [{ picture: { id: Number(p[0]), name: p[1], origin: Number(p[2] || 0), x: Number(p[4] || 0), y: Number(p[5] || 0), scaleX: Number(p[6] ?? 100), scaleY: Number(p[7] ?? 100), opacity: Number(p[8] ?? 255), ...(Number(p[9]) === 1 ? { blendMode: 1 } : {}) } }];
     }
+    // XP blend types: 0 normal, 1 additive (the player's blend mode 1), 2 subtract (no player equivalent: drawn normally).
     // 232 params are [id, duration, origin, designation, x, y, zoomX, zoomY,
     // opacity, blend] (verified: pictures[number].move(duration, origin, x, y,
     // zx, zy, op, blend) against Game_Picture#move's signature) — same fields as
@@ -788,7 +919,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
         movePicture: {
           id: Number(p[0]), x: Number(p[4] || 0), y: Number(p[5] || 0),
           scaleX: Number(p[6] ?? 100), scaleY: Number(p[7] ?? 100), opacity: Number(p[8] ?? 255),
-          duration: Number(p[1] || 0) / 20, wait: false
+          duration: Number(p[1] || 0) / 20, wait: false, ...(Number(p[9]) === 1 ? { blendMode: 1 } : {})
         }
       }];
     }
@@ -864,8 +995,8 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     }
     const supported = new Set([
       0, 101, 102, 103, 104, 105, 106, 108, 112, 113, 115, 116, 117, 118, 119, 121, 123, 125,
-      126, 127, 128, 129, 201, 203, 208, 209, 210, 221, 222, 223, 224, 225, 231, 232,
-      234, 235, 241, 242, 245, 246, 247, 248, 249, 250, 251, 313, 314, 315, 316, 317, 318, 319, 355,
+      126, 127, 128, 129, 201, 203, 208, 210, 221, 222, 223, 224, 225, 231, 232,
+      205, 233, 234, 235, 236, 241, 242, 245, 246, 247, 248, 249, 250, 251, 313, 314, 315, 316, 317, 318, 319, 355,
       301, 401, 402, 403, 404, 405, 408,
       411, 412, 413, 509, 601, 602, 603, 604, 655
     ]);
@@ -891,10 +1022,10 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     // tone), 208 supported (player transparency via setTransparent),
     // 210 supported no-op (sequential execution satisfies the wait),
     // 231/232 partial (direct appointments only; blend mode unmapped),
-    // 233 dropped (no vocabulary entry), 236 dropped (weather, not rendered),
+    // 233 supported (rotatePicture), 236 supported (weather),
     // 103/104 supported (number input and message options), 212/213/214/
     // 215/216 dropped (no handler in the shipped Interpreter at all).
-    const partial = new Set([111, 122, 202, 204, 231, 232, 234]);
+    const partial = new Set([111, 122, 202, 204, 209, 231, 232, 234]);
     // Like MV, 111/122 promote to supported when the corpus used only mapped
     // shapes: the fallback maps above stay empty and no manifest carries markers.
     if (!unsupportedBranchFallbacks.size) { partial.delete(111); supported.add(111); }
@@ -920,9 +1051,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
   }
   // VX has no Tilesets database and maps carry no tileset_id: one global
   // tileset (Graphics/System/TileA1..A5, TileB..E, copied to img/tilesets
-  // below). Passage flags have no database source, so the manifest carries
-  // none and conversion warns loudly; movement stays unclamped until the
-  // source is found (see T122).
+  // below). Passage flags live in System.passages, indexed by tile ID.
   // Ace does ship Tilesets.rvdata2: one entry per database tileset with its
   // sheet names and passage flags (assumed RPG::Tileset shape, see
   // tools/rgss-ace.mjs); a missing table falls back to VX's posture loudly.
@@ -930,7 +1059,6 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
   if (isVx) {
     tilesets = [{ id: 0, tilesetNames: [...VX_TILESET_SHEETS], autotileNames: [],
       flags: [], priorities: [], terrainTags: [], global: true }];
-    console.warn('MWGP convert: VX tile passage flags have no database source; the manifest carries empty flags and every tile reads as passable');
   } else if (isAce) {
     let records = null;
     try { records = decodeMarshal(await readFile(dataFile('Tilesets'))); }
@@ -970,6 +1098,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
   setInterpreterMethods(libraryIndex?.interpreterMethods);
   if (libraryIndex) setKnownMethods(libraryIndex.allDefNames);
   const maps = [];
+  const missingParallaxes = new Set();
   let shadowWarned = false;
   const mapFiles = (await readdir(dataDir)).filter(item => /^Map\d+/i.test(item) && item.toLowerCase().endsWith(dataExt)).sort();
   phase.end();
@@ -999,6 +1128,11 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     const mwgEvents = [...events.values()].map(event => convertEvent(event, id));
     const bgm = field(sourceMap, 'bgm', null);
     const bgs = field(sourceMap, 'bgs', null);
+    const parallaxName = isVxLike ? String(field(sourceMap, 'parallax_name', '') || '') : '';
+    if (parallaxName && !missingParallaxes.has(parallaxName) && !existsSync(join(source, 'Graphics', 'Parallaxes', `${parallaxName}.png`))) {
+      missingParallaxes.add(parallaxName);
+      console.warn(`MWGP convert: parallax '${parallaxName}' is missing from Graphics/Parallaxes; map ${id} will not draw it`);
+    }
     // VX MapInfo unwraps to {@name, ...} ivars; surface a clean {name} like the
     // player (save labels) and the map index (stub names) read.
     const mapInfo = isVxLike
@@ -1012,6 +1146,14 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       bgm: bgm ? { name: field(bgm, 'name', ''), volume: Number(field(bgm, 'volume', 100)), pitch: Number(field(bgm, 'pitch', 100)) } : null,
       autoplayBgs: Boolean(field(sourceMap, 'autoplay_bgs', false)),
       bgs: bgs ? { name: field(bgs, 'name', ''), volume: Number(field(bgs, 'volume', 100)), pitch: Number(field(bgs, 'pitch', 100)) } : null,
+      // RGSS2/3 parallax_show is an editor-only preview flag, not a runtime visibility flag.
+      ...(isVxLike ? {
+        parallaxName,
+        parallaxLoopX: field(sourceMap, 'parallax_loop_x', false) === true,
+        parallaxLoopY: field(sourceMap, 'parallax_loop_y', false) === true,
+        parallaxSx: Number(field(sourceMap, 'parallax_sx', 0) || 0),
+        parallaxSy: Number(field(sourceMap, 'parallax_sy', 0) || 0)
+      } : {}),
       settings: {
         panoramaName: String(field(sourceMap, 'panorama_name', '') || ''), panoramaHue: Number(field(sourceMap, 'panorama_hue', 0) || 0),
         fogName: String(field(sourceMap, 'fog_name', '') || ''), fogHue: Number(field(sourceMap, 'fog_hue', 0) || 0), fogOpacity: Number(field(sourceMap, 'fog_opacity', 0) || 0),
@@ -1104,6 +1246,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     }
   }
   await copyTree(join(source, 'Graphics', 'Pictures'), join(output, 'assets', 'img', 'pictures'));
+  if (isVxLike) await copyTree(join(source, 'Graphics', 'Parallaxes'), join(output, 'assets', 'img', 'parallaxes'));
   await copyTree(join(source, 'Graphics'), join(output, 'assets', 'graphics'));
   if (existsSync(join(source, 'Fonts'))) await copyTree(join(source, 'Fonts'), join(output, 'assets', 'fonts'));
   // Audio/BGM, Audio/bgm, ... -> assets/audio/<lowercase kind>: the player and the server address
@@ -1114,6 +1257,21 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     }
   }
   const system =decodeMarshal(await readFile(dataFile('System')));
+  if (isVx) {
+    // RGSS2 stores coarse passage flags: bit 0 blocks characters, bits 1-3
+    // block boats/ships or airship landing, bit 4 is above-character priority.
+    // MWGP uses direction masks and vehicle bits, so expand the source flags.
+    const passages = tableData(field(system, 'passages', null));
+    if (!passages.length) console.warn('MWGP convert: VX System.passages is missing or empty; tiles will read as passable');
+    tilesets[0].flags = passages.map(flags =>
+      (flags & 0x01 ? 0x0f : 0)
+        | (flags & 0x02 ? 0x200 : 0)
+        | (flags & 0x04 ? 0x400 : 0)
+        | (flags & 0x08 ? 0x800 : 0)
+        | (flags & 0x10 ? 0x10 : 0)
+        | (flags & 0x40 ? 0x40 : 0)
+        | (flags & 0x80 ? 0x80 : 0));
+  }
   const characterDir = join(source, 'Graphics', 'Characters');
   const characterFiles = new Map();
   if (existsSync(characterDir)) {
@@ -1159,6 +1317,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     autotiles: existsSync(join(source, 'Graphics', 'Autotiles')),
     characters: existsSync(join(source, 'Graphics', 'Characters')),
     pictures: existsSync(join(source, 'Graphics', 'Pictures')),
+    parallaxes: isVxLike && existsSync(join(source, 'Graphics', 'Parallaxes')),
     audio: existsSync(join(source, 'Audio'))
   };
   phase.end();
@@ -1177,7 +1336,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     (function collect(value) {
       if (Array.isArray(value)) value.forEach(collect);
       else if (value && typeof value === 'object') {
-        if (typeof value.script === 'string' && typeof value.js === 'string') snippetCommands.push(value);
+        if ((typeof value.script === 'string' || typeof value.source === 'string') && typeof value.js === 'string') snippetCommands.push(value);
         for (const key of Object.keys(value)) if (typeof value[key] === 'object') collect(value[key]);
       }
     })(maps.map(map => map.mwgEvents));

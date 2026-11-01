@@ -29,6 +29,7 @@ export async function runShop({ database, state, items, weapons, armors, goods =
   const inventories = { items, weapons, armors };
   const header = () => `${state.gold}${currency}`;
   const say = async text => { await present({ text }); };
+  let traded = false; // set by the first purchase or sale; the result tells the caller whether a transaction happened
 
   const buyEntries = (goods || []).filter(entry => Number(entry?.id) > 0).map(entry => {
     const store = STORES[Number(entry.kind)] || 'items';
@@ -61,7 +62,7 @@ export async function runShop({ database, state, items, weapons, armors, goods =
       if (max < 1) { await say(owned >= MAX_ITEM ? 'You cannot carry more.' : 'Not enough gold.'); continue; }
       const amount = await chooseQuantity(max, `${entry.item.name} - ${entry.price}${currency}`);
       if (!amount) continue;
-      state.gold -= entry.price * amount;
+      state.gold -= entry.price * amount; traded = true;
       inventories[entry.store][entry.id] = owned + amount;
     }
   };
@@ -77,20 +78,20 @@ export async function runShop({ database, state, items, weapons, armors, goods =
       if (!entry) return;
       const amount = await chooseQuantity(entry.count, `${entry.item.name} - ${sellPrice(entry.item)}${currency}`);
       if (!amount) continue;
-      state.gold += sellPrice(entry.item) * amount;
+      state.gold += sellPrice(entry.item) * amount; traded = true;
       inventories[entry.store][entry.id] -= amount;
       if (inventories[entry.store][entry.id] <= 0) delete inventories[entry.store][entry.id];
     }
   };
 
-  if (!buyEntries.length && !ownedEntries().length) { await say('This shop has nothing available.'); return; }
+  if (!buyEntries.length && !ownedEntries().length) { await say('This shop has nothing available.'); return false; }
   for (;;) {
     const chosen = await pick(header(), [
       { label: terms.messages?.buy || 'Buy', run: buy },
       { label: terms.messages?.sell || 'Sell', run: sell },
       { label: terms.messages?.cancel || 'Leave', run: null },
     ], { back: false });
-    if (!chosen?.run) return;
+    if (!chosen?.run) return traded;
     await chosen.run();
   }
 }

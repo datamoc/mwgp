@@ -910,3 +910,39 @@ export const ASYNC_BUILTINS = ['pbMessage', 'pbConfirmMessage', 'pbConfirmMessag
   const all = new Set(ASYNC_BUILTINS), strong = new Set(ASYNC_BUILTINS);
 ```
 
+## Foreground.js note tags in the MV/MZ converter and player (removed 2026-11-01)
+
+- **What it did:** `tools/convert-mv.js` parsed a third-party plugin's map-note tags (`<fgName>`, `<fgLoopX/Y>`,
+  `<fgSx/Sy>`, `<fgSwitch>`, `<fgNotSwitch>`, plus the `_b` second layer with its own gate) into
+  `data.settings.foreground` / `foregroundB`; `src/player/player-core.js` drew those two tiled layers over the
+  world, switching them by their own switches and scrolling them at their own rates (`selectForegroundLayer`,
+  `updateForeground`, `foregroundOrigin`).
+- **Relied on by:** Karryn's Prison (map notes); any other project using the same plugin.
+- **Why it went:** a plugin's note syntax is the plugin's, not the engine's. Reading those tags by name is exactly
+  the plugin-specific handling this repository forbids, however common the plugin is: a game beyond the stock
+  engine must be served by *running its own code* (the plugin's JS in the sandbox), or by a loud gap.
+- **Generic path now:** the converter keeps the map `note` as plain data and emits no foreground layer; the player
+  draws none. What survived is `tileOrigin`, the generic tiling-origin maths the MV/MZ **map parallax** (a map
+  property) and Change Parallax 284 already use — engine behaviour, not a plugin's.
+
+`tools/convert-mv.js` (before the change):
+
+```js
+  function parseForegroundLayer(note, suffix, switchTags) {
+    const name = tag('fgName');
+    if (!name) return null;
+    return { name, zero: name.startsWith('!'), loopX: text.includes(`<fgLoopX${suffix}:`) /* ... */ };
+  }
+```
+
+`src/player/player-core.js` (before the change):
+
+```js
+    updateForeground(dt) {
+      const a = mapSettings.foreground || null, b = mapSettings.foregroundB || null;
+      const active = selectForegroundLayer(a, b, isOn);
+      /* ... */
+    }
+```
+
+

@@ -26,8 +26,18 @@ export function moveInterval(speed, frequency) {
 }
 
 // Game_Event.isNearThePlayer: the sum of both distances under 20 tiles.
-export function isNearPlayer(event, player) {
-  return Math.abs(event.x - player.x) + Math.abs(event.y - player.y) < 20;
+function axisDelta(from, to, size, loop) {
+  let delta = from - to;
+  if (loop && size > 0) {
+    if (delta > size / 2) delta -= size;
+    else if (delta < -size / 2) delta += size;
+  }
+  return delta;
+}
+
+export function isNearPlayer(event, player, map = {}) {
+  return Math.abs(axisDelta(event.x, player.x, map.width, map.loopX))
+    + Math.abs(axisDelta(event.y, player.y, map.height, map.loopY)) < 20;
 }
 
 function randomDirection(rng) {
@@ -35,9 +45,9 @@ function randomDirection(rng) {
 }
 
 // Game_Character.moveTowardCharacter: the longer axis first, then the other one when that move fails.
-function towardPlayer(event, player) {
-  const sx = event.x - player.x;
-  const sy = event.y - player.y;
+function towardPlayer(event, player, map = {}) {
+  const sx = axisDelta(event.x, player.x, map.width, map.loopX);
+  const sy = axisDelta(event.y, player.y, map.height, map.loopY);
   const horizontal = sx === 0 ? [] : [sx > 0 ? 'left' : 'right'];
   const vertical = sy === 0 ? [] : [sy > 0 ? 'up' : 'down'];
   return Math.abs(sx) > Math.abs(sy) ? [...horizontal, ...vertical] : [...vertical, ...horizontal];
@@ -45,7 +55,7 @@ function towardPlayer(event, player) {
 
 // Directions to try, in order, for one self-movement decision; an empty list means stand still this time.
 // `facing` is the event's current direction (moveForward).
-export function chooseDirections({ type, event, player, facing = 'down', rng = Math.random }) {
+export function chooseDirections({ type, event, player, facing = 'down', map, rng = Math.random }) {
   if (type === 1) {
     const roll = Math.floor(rng() * 6);
     if (roll <= 1) return [randomDirection(rng)];
@@ -53,9 +63,9 @@ export function chooseDirections({ type, event, player, facing = 'down', rng = M
     return [];
   }
   if (type === 2) {
-    if (!isNearPlayer(event, player)) return [randomDirection(rng)];
+    if (!isNearPlayer(event, player, map)) return [randomDirection(rng)];
     const roll = Math.floor(rng() * 6);
-    if (roll <= 3) return towardPlayer(event, player);
+    if (roll <= 3) return towardPlayer(event, player, map);
     if (roll === 4) return [randomDirection(rng)];
     return [facing];
   }
@@ -88,7 +98,7 @@ export function rm2kInterval(speed, frequency, { random = false, rng = Math.rand
 
 // Game_Event::MoveTypeRandom, MoveTypeCycle and MoveTypeTowardsOrAwayPlayer: the directions to try, in order.
 // `inSight` stands for "within the screen and two tiles around it" (the scene knows the camera).
-export function chooseRm2kDirections({ type, event, player, facing = 'down', inSight = true, rng = Math.random }) {
+export function chooseRm2kDirections({ type, event, player, facing = 'down', inSight = true, map, rng = Math.random }) {
   if (type === 1) {
     const draw = Math.floor(rng() * 10);
     if (draw < 3) return [facing];
@@ -107,7 +117,7 @@ export function chooseRm2kDirections({ type, event, player, facing = 'down', inS
     const draw = Math.floor(rng() * 10);
     if (draw === 0) return [facing];
     if (draw === 1) return [DIRECTIONS[Math.floor(rng() * 4)]];
-    const toward = towardPlayer(event, player);
+    const toward = towardPlayer(event, player, map);
     return type === 2 ? toward : toward.map(direction => REVERSE[direction]);
   }
   return [];

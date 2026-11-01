@@ -496,10 +496,13 @@ function exportModuleMethods(js, pieces) {
 //  - a parallel attribute assignment `a.x, a.y = a.y, a.x` arrives as `[a.x = , a.y = ] = [a.y, a.x]`: it is the destructuring
 //    assignment `[a.x, a.y] = [a.y, a.x]`, which also swaps (two plain assignments in a row would not);
 //  - a splatted return arrives as `return ...foo(...)`.
+//  - an alias of an inherited setter arrives as `P.A = P.B=` (the trailing `=`
+//    is Ruby syntax, not a JS reference): the copy reads `P.B`.
 const repairParseBlockers = js => js
   .replace(/\bget\s+([A-Za-z_$][\w$]*)\s*\(([^()]+)\)\s*\{/g, '$1($2) {')
   .replace(/\[([^\[\],]+?)\s*=\s*,\s*([^\[\],]+?)\s*=\s*\]\s*=\s*\[\s*([^\[\],]+)\s*,\s*([^\[\],]+)\s*\]/g, '[$1, $2] = [$3, $4]')
-  .replace(/\breturn\s+\.\.\./g, 'return ');
+  .replace(/\breturn\s+\.\.\./g, 'return ')
+  .replace(/((?:^|[;{}])\s*[\w$.]+\s*=\s*[\w$.]+)=(?=\s*(?:[;\n}]|$))/gm, '$1');
 
 export function transpileUnit(unit) {
   const singletonAliasTargets = new Map(unit.pieces.flatMap(piece => singletonAliases(piece.text, piece.script)));
@@ -682,6 +685,41 @@ export function transpileUnit(unit) {
       js = `${js.slice(0, at)}(super.${original.slice(0, -1)} = ${args})${js.slice(end)}`;
     }
   }
+  // An alias of an inherited setter has no body to rename (`alias x_foo foo` + `def foo=`), so the transpiler leaves a bare
+  // `x_foo(value)` that resolves to a stub. Inside the overriding setter that call runs the parent's setter: `super` there is
+  // the parent, so it becomes a native store through the display proxy (`(super.foo = value)`).
+  for (const [aliasName, baseName] of resolvedAliases.setterAliases || []) {
+    const escapedAlias = aliasName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedBase = baseName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const headPattern = new RegExp(`(?<![\\w$])set\\s+${escapedBase}\\s*\\(`, 'g');
+    const ranges = [];
+    let head;
+    while ((head = headPattern.exec(js))) {
+      const open = js.indexOf('{', head.index);
+      if (open < 0) continue;
+      let depth = 0, end = open;
+      while (end < js.length) { const char = js[end++]; if (char === '{') depth++; else if (char === '}') { if (--depth === 0) break; } }
+      if (depth !== 0) continue;
+      ranges.push([open, end]);
+    }
+    const callPattern = new RegExp(`(?<![\\w$.:])${escapedAlias}\\s*\\(`, 'g');
+    for (let r = ranges.length - 1; r >= 0; r--) {
+      const [start, stop] = ranges[r];
+      const body = js.slice(start, stop);
+      let out = '', at = 0, callAt, changed = false;
+      while ((callAt = callPattern.exec(body))) {
+        let depth = 1, end = callAt.index + callAt[0].length;
+        while (end < body.length && depth > 0) { const char = body[end++]; if (char === '(') depth++; else if (char === ')') depth--; }
+        if (depth !== 0) break;
+        const args = body.slice(callAt.index + callAt[0].length, end - 1);
+        if (/,(?![^()]*\))/.test(args)) continue;
+        out += `${body.slice(at, callAt.index)}(super.${baseName} = ${args})`;
+        at = end; changed = true;
+      }
+      if (changed) { out += body.slice(at); js = js.slice(0, start) + out + js.slice(stop); }
+    }
+  }
+
   // Namespaces emitted as IIFEs need the root dropped so eager references
   // resolve to local nested constants. Direct class/object units have already
   // initialized their root before later declarations, so keep that root.

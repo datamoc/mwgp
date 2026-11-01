@@ -8,6 +8,7 @@ export function resolveInitializeAliases(source) {
   const escapeName = name => name.replace(/[?!]/g, char => '\\' + char);
   const methods = new Set();
   const renames = new Map();   // alias -> the method name it was renamed from (for `super` inside the renamed body)
+  const setterAliases = new Map();   // alias -> the inherited setter it shadows (for a bare alias call inside the override)
   let rootSuper = null;
   let preSuper = [];   // `@x = value` lines the root initialize runs before its `super`: they stay ahead of it
   let sawInitialize = false;
@@ -51,6 +52,17 @@ export function resolveInitializeAliases(source) {
         const call = new RegExp(`(?<![.\\w:@$])${escapeName(name)}(?=\\()`, 'g');
         const rewritten = source.slice(alias.index + line.length).replace(call, 'self.set');
         source = source.slice(0, alias.index + line.length) + rewritten;
+        skipped.add(line); continue;
+      }
+      // An alias of an inherited setter that a later override wraps (`alias x_foo foo` + `def foo=` calling `x_foo(value)`):
+      // no prior body exists to rename, and the transpiler leaves a bare `x_foo(value)` that resolves to a stub. The call runs
+      // the parent's setter, so record it for the post-transpile rewrite to `super.foo = value`.
+      const baseDef = new RegExp(`^[ \\t]*def ${escapeName(original)}=[^\\w?!]`, 'gm');
+      baseDef.lastIndex = alias.index + line.length;
+      let baseFound = null;
+      while ((baseFound = baseDef.exec(source))) {
+        if (containerPath(source, baseFound.index) === aliasContainer) { setterAliases.set(name.replace(/[?!]$/, ''), original.replace(/[?!]$/, '')); break; }
+        if (baseFound.index > alias.index + 20000) break;
       }
       skipped.add(line); continue;
     }
@@ -114,7 +126,7 @@ export function resolveInitializeAliases(source) {
       source = `${source.slice(0, insertAt)}\n${lead}${final[1]}  super(${rootSuper})${source.slice(insertAt)}`;
     }
   }
-  return { source, methods, renames };
+  return { source, methods, renames, setterAliases };
 }
 
 // The `class`/`module` bodies enclosing `offset`, outermost first, found by walking up the lines to ever smaller indentation. A script

@@ -13,6 +13,12 @@ import { Filter } from '../transpilers/ruby2js-master/demo/selfhost/ruby2js.js';
 
 // RGSS-native zero-arg calls with no Ruby `def` anywhere in a project's own scripts.
 const BUILTIN_ZERO_ARG_METHODS = ['transition', 'freeze', 'frame_reset', 'dir4', 'dir8'];
+// These names are common on unrelated objects too, so do not add them to the
+// global name set: only the stock RGSS module receiver establishes a call.
+const BUILTIN_MODULE_METHODS = {
+  Graphics: new Set(['update', 'snap_to_bitmap']),
+  Input: new Set(['update'])
+};
 // Ruby2JS represents Array#length (and a number of other JS-native members)
 // as a property. Do not turn these into calls merely because a game happens
 // to define a Ruby method with the same name somewhere in its script corpus.
@@ -88,7 +94,8 @@ export class RgssCalls extends Filter.Processor {
     // The runtime Hash adapter supports both `.keys` and `.keys()` already.
     const constantHash = receiver?.type === 'const' && /^[A-Z0-9_]+$/.test(String(receiver.children?.[1]));
     const constantMethod = receiver?.type === 'const' && !constantHash && ['keys', 'values', 'entries'].includes(String(method)) && knownMethods.has(method);
-    if (node.type === 'send' && args.length === 0 && knownMethods.has(method) && (!JS_NATIVE_ZERO_ARG_PROPERTIES.has(String(method)) || constantMethod) && !mapRecordField) {
+    const builtinModuleMethod = receiver?.type === 'const' && receiver.children?.[0] == null && BUILTIN_MODULE_METHODS[receiver.children?.[1]]?.has(String(method));
+    if (node.type === 'send' && args.length === 0 && (builtinModuleMethod || (knownMethods.has(method) && (!JS_NATIVE_ZERO_ARG_PROPERTIES.has(String(method)) || constantMethod) && !mapRecordField))) {
       // Ruby permits receiver-less zero-argument method calls (current_gender)
       // and receiver calls (gender.capitalize) without parentheses. Ruby2JS
       // otherwise emits a function reference for the former, which then leaks
