@@ -64,3 +64,76 @@ export function directionBit(dx, dy) {
   if (dx > 0) return 0x04;
   return 0x08;
 }
+
+// Tile flag bits of the tileset (Game_Map.isLadder / isCounter / isDamageFloor) and the vehicle passage bits.
+export const TILE_FLAG_LADDER = 0x20;
+export const VEHICLE_BOAT_BIT = 0x200, VEHICLE_SHIP_BIT = 0x400, VEHICLE_AIRSHIP_BIT = 0x800;
+export const TILE_FLAG_COUNTER = 0x80;
+export const TILE_FLAG_DAMAGE_FLOOR = 0x100;
+
+// ---- move routes ----
+// A converted route split where its script steps fall: consecutive movement
+// descriptors group into runner segments, each script step stands alone.
+// Pure so tests can pin the split; the scene runs the segments in order.
+export function routeSegments(steps) {
+  const segments = [];
+  let chunk = [];
+  for (const step of steps || []) {
+    if (step?.script !== undefined || step?.addMove || step?.addFace || step?.addJump || step?.addToggle || step?.addSetting || step?.addSwitch || step?.addGraphic || step?.addSound || step?.routeOption || step?.routeThrough || step?.routeImage || step?.routeSwitch || step?.sound) {
+      if (chunk.length) { segments.push({ steps: chunk }); chunk = []; }
+      if (step.script !== undefined) segments.push({ script: step.script });
+      else if (step.addMove) segments.push({ addMove: step.addMove });
+      else if (step.addFace) segments.push({ addFace: step.addFace });
+      else if (step.addJump) segments.push({ addJump: step.addJump });
+      else if (step.addToggle) segments.push({ addToggle: step.addToggle });
+      else if (step.addSetting) segments.push({ addSetting: step.addSetting });
+      else if (step.addSwitch) segments.push({ addSwitch: step.addSwitch });
+      else if (step.addGraphic) segments.push({ addGraphic: step.addGraphic });
+      else if (step.addSound) segments.push({ addSound: step.addSound });
+      else if (step.routeOption) segments.push({ routeOption: step.routeOption });
+      else if (step.routeThrough) segments.push({ routeThrough: step.routeThrough });
+      else if (step.routeImage) segments.push({ routeImage: step.routeImage });
+      else if (step.routeSwitch) segments.push({ routeSwitch: step.routeSwitch });
+      else segments.push({ sound: step.sound });
+    } else if (step && step.transp !== undefined) {
+      // A transparency step stands alone: the scene applies the alpha between movement chunks.
+      if (chunk.length) { segments.push({ steps: chunk }); chunk = []; }
+      segments.push({ transp: step.transp });
+    } else if (step) chunk.push(step);
+  }
+  if (chunk.length) segments.push({ steps: chunk });
+  return segments;
+}
+
+// The converter's move-step descriptors as MoveRouteRunner steps. `aim` answers where "the player" is for toward/away
+// (null for a route with nothing to aim at, which drops those steps). A step it does not know is dropped.
+export function toRouteSteps(steps, aim = null) {
+  const out = [];
+  for (const step of steps || []) {
+    if (!step || typeof step !== 'object') continue;
+    if (step.transp !== undefined) continue;   // applied as a route segment, not a runner step
+    if (step.wait !== undefined) out.push({ wait: Math.max(0, Number(step.wait) || 0) });
+    else if (step.turn) {
+      if (step.turn === 'toward' || step.turn === 'away') { if (aim) out.push({ turn: step.turn, target: aim }); }
+      else out.push({ turn: step.turn });
+    }
+    else if (Number.isFinite(step.dx) && Number.isFinite(step.dy)) out.push({ step: { dx: step.dx, dy: step.dy } });
+    else if (step.jump && Number.isFinite(step.jump.dx) && Number.isFinite(step.jump.dy)) out.push({ jump: { dx: step.jump.dx, dy: step.jump.dy } });
+    // MV picks a random cardinal direction; diagonals never come out of random.
+    else if (step.random) out.push({ dir: 'random' });
+    else if (step.forward) out.push({ dir: 'forward' });
+    else if (step.backward) out.push({ dir: 'backward' });
+    else if ((step.toward || step.away) && aim) out.push({ dir: step.toward ? 'toward' : 'away', target: aim });
+  }
+  return out;
+}
+
+// Tiling origin in px for one parallax axis: full map-scroll rate for `!`
+// zero-parallax images, half rate for loop flags, screen-fixed otherwise.
+// Scroll and drift arrive in tiles; tilePx scales back to px, the same
+// `Game_Map.parallaxOx` maths the engine uses.
+export function tileOrigin(loop, zero, scrollTiles, driftTiles, tilePx) {
+  if (zero) return (scrollTiles + driftTiles) * tilePx;
+  if (loop) return (scrollTiles + driftTiles) * tilePx / 2;
+  return 0;
+}

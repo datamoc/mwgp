@@ -1,7 +1,8 @@
 # Splitting `src/player/player-core.js`
 
-Status: started. Moved so far, without the `ctx` step: the pure helpers (`autotile.js`, `asset-names.js`, `geometry.js`) and four groups of `PlayerScene` methods that use no closure
-variable (`scene-pictures.js`, `scene-maniac.js`, `scene-battle.js`, `scene-effects.js`, installed with `installMethods`), plus the helpers they share (`scene-support.js`, `battle-look.js`).
+Status: started. Moved so far, without the `ctx` step: the pure helpers (`autotile.js`, `asset-names.js`, `geometry.js`, `event-commands.js`) and seven groups of `PlayerScene` methods that use no
+closure variable (`scene-pictures.js`, `-maniac`, `-battle`, `-effects`, `-movement`, `-events`, `-system`, installed with `installMethods`), plus the helpers they share (`scene-support.js`, `battle-look.js`).
+`player-core.js` went from 5,945 to 3,976 lines. What is left needs the `ctx` step (methods reading `project`, `mwg`, `mapEntry`, `map`, ...).
 The measurement below is from before that work; 132 methods (1,214 lines) use no closure variable at all, 231 use at most two, and only 60 closure names are read in total
 (`project` by 52 methods, `mwg` 43, `mapEntry` 36, `map` 20): the `ctx` object of step 1 is small.
 Measured on 2026-11-01 (the figures move, re-measure before starting).

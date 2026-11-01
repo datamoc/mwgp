@@ -4,11 +4,15 @@ import { assetUrl } from './asset-url.js';
 import { autotileDrawOps, autotileSource, buildAutotileSheet } from './autotile.js';
 import { installMethods, formatTimer, SLOT_COUNT } from './scene-support.js';
 import { gaugePalette, readWindowPalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern } from './battle-look.js';
+import { ExitEventSignal, JumpSignal, resolveGameDataOperand, prepareEventCommands } from './event-commands.js';
+import { characterCellIndex, characterDepth, characterGeometry, characterPixelSize, directionBit, passageAllowsStep, routeSegments, toRouteSteps, tileOrigin, TILE_FLAG_LADDER, VEHICLE_BOAT_BIT, VEHICLE_SHIP_BIT, VEHICLE_AIRSHIP_BIT, TILE_FLAG_COUNTER, TILE_FLAG_DAMAGE_FLOOR } from './geometry.js';
+import { movementMethods } from './scene-movement.js';
+import { eventMethods } from './scene-events.js';
+import { systemMethods } from './scene-system.js';
 import { pictureMethods } from './scene-pictures.js';
 import { maniacMethods } from './scene-maniac.js';
 import { battleMethods } from './scene-battle.js';
 import { effectMethods } from './scene-effects.js';
-import { characterCellIndex, characterDepth, characterGeometry, characterPixelSize, directionBit, passageAllowsStep } from './geometry.js';
 import { childBlocks, collectActorImageNames, collectAnimationSheetNames, collectMeNames, collectMusicNames, collectPictureNames, collectPortraitNames, collectRouteImageNames, collectSoundNames, collectVehicleImageNames } from './asset-names.js';
 import { createBattleEngine } from './battle-engine.js';
 import { chooseDirections, chooseRm2kDirections, DEFAULT_FREQUENCY, DEFAULT_SPEED, DIRECTION_STEPS, moveFrames, moveInterval, rm2kInterval, rm2kMoveFrames, rm2kStopFrames, stopFrames } from './event-movement.js';
@@ -42,10 +46,6 @@ const PLAYER_MOVE_SPEED = 6;
 // 2 subtraction (mwg's Picture registers Pixi's `subtract` mode when it is asked for).
 const PICTURE_BLEND_MODES = ['normal', 'add', 'multiply', 'screen'];
 const PICTURE_BLEND_MODES_RGSS = ['normal', 'add', 'subtract'];
-const TILE_FLAG_LADDER = 0x20;
-const VEHICLE_BOAT_BIT = 0x200, VEHICLE_SHIP_BIT = 0x400, VEHICLE_AIRSHIP_BIT = 0x800;
-const TILE_FLAG_COUNTER = 0x80;
-const TILE_FLAG_DAMAGE_FLOOR = 0x100;
 
 const warnedTriggers = new Set();
 export function checkPageTriggers(mapEntry) {
@@ -223,7 +223,7 @@ async function loadRubyImages(project) {
   await Promise.all(Array.from({ length: 16 }, worker));
 }
 
-export { formatTimer, gaugePalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern, autotileDrawOps, autotileSource, characterCellIndex, characterDepth, characterGeometry, characterPixelSize, passageAllowsStep };
+export { JumpSignal, resolveGameDataOperand, prepareEventCommands, routeSegments, toRouteSteps, tileOrigin, formatTimer, gaugePalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern, autotileDrawOps, autotileSource, characterCellIndex, characterDepth, characterGeometry, characterPixelSize, passageAllowsStep };
 
 export async function startMwgPlayer(canvas, project) {
   await loadPluginFiles(project);
@@ -739,7 +739,6 @@ export async function startMwgPlayer(canvas, project) {
     // airship flies anywhere and lands only on a fully passable tile with the landing bit clear. Other engines' tile flags carry
     // no such bits, so their vehicles still ignore passability.
     usesVehiclePassability() { return /rpg-maker-(m[vz]|200[03])/.test(String(project.source?.engine || '')); }
-    tileIdsAt(x, y) { return Array.from({ length: 4 }, (_, index) => this.tileIdAt(x, y, 3 - index)); }
     vehicleCanEnter(x, y) {
       if (x < 0 || y < 0 || x >= map.width || y >= map.height) return false;
       if (this.activeVehicle === 'airship') return true;
@@ -798,17 +797,6 @@ export async function startMwgPlayer(canvas, project) {
       }
       this.updateCamera();
     }
-    setVehicleLocation(spec, state) {
-      const name = ['boat', 'ship', 'airship'][Number(spec?.vehicle)];
-      if (!name) return;
-      const read = value => Number(state?.game?.variable?.(String(value)) ?? 0);
-      const mapId = spec.mapId !== undefined ? Number(spec.mapId) : read(spec.mapVar);
-      const x = spec.x !== undefined ? Number(spec.x) : read(spec.xVar);
-      const y = spec.y !== undefined ? Number(spec.y) : read(spec.yVar);
-      if (!Number.isInteger(mapId) || !Number.isInteger(x) || !Number.isInteger(y)) { console.warn("MWGP vehicle location is invalid; ignoring it", spec); return; }
-      this.rpgExtra.vehicles = { ...(this.rpgExtra.vehicles || {}), [name]: { ...(this.rpgExtra.vehicles?.[name] || {}), mapId, x, y } };
-      this.refreshVehicleSprites();
-    }
     restoreRuntimeState(state) {
       this.mapRuntime = state?.mapRuntime && typeof state.mapRuntime === 'object' ? state.mapRuntime : {};
       const current = this.mapRuntime[String(mapEntry.id)] || {};
@@ -835,15 +823,6 @@ export async function startMwgPlayer(canvas, project) {
       const alpha = [...this.eventAlpha.entries()];
       this.mapRuntime[String(mapEntry.id)] = { events, alpha };
       return this.mapRuntime;
-    }
-    runtimeState(extra = {}) {
-      return {
-        audio: this.audio?.snapshot(),
-        ...extra,
-        mapRuntime: this.captureRuntimeState(),
-        routeThrough: Object.fromEntries(this.routeThrough),
-        ...(this.playerRouteImage ? { playerRouteImage: this.playerRouteImage } : {})
-      };
     }
     update(dt) {
       this.rpgExtra.frameCount = Number(this.rpgExtra.frameCount || 0) + 1;
@@ -960,15 +939,6 @@ export async function startMwgPlayer(canvas, project) {
       };
       if (written) apply(mwg.Texture2D.from(written), written.width, written.height);
       else if (url) loadResource(url).then(() => { const texture = mwg.Resources.texture(url); apply(texture, texture.width, texture.height); }, error => console.warn(`MWGP player graphic "${name}" could not be loaded`, error));
-    }
-    // Game_Vehicle.updateAirshipAltitude: the airship rises while it is being driven (up to one tile)
-    // and lowers back down when parked; the lift is applied to its sprite in updateCamera.
-    updateVehicleAltitude(dt) {
-      const target = this.activeVehicle === 'airship' ? 48 : 0;
-      const step = 120 * dt;   // engine: 2 per frame at 60 fps
-      this.airshipAltitude ??= 0;
-      if (this.airshipAltitude < target) this.airshipAltitude = Math.min(target, this.airshipAltitude + step);
-      else if (this.airshipAltitude > target) this.airshipAltitude = Math.max(target, this.airshipAltitude - step);
     }
     updateCamera() {
       // Screen shake has no mwg primitive, so it is a plain jitter on the
@@ -1119,12 +1089,6 @@ export async function startMwgPlayer(canvas, project) {
         this.followers.push({ actorId, memberIndex, hasGraphic, sprite, mover, size });
       }
     }
-    // Game_Followers.visible: switched by command 216 (the system flag is true when they show).
-    followersShown() { return this.rpgExtra.system?.followers !== false; }
-    // The cells before a step: the leader's, then each follower's. A follower moves to the cell in front of it in this list.
-    followerTrail() {
-      return [{ x: this.mover.x, y: this.mover.y }, ...(this.followers || []).map(follower => ({ x: follower.mover.x, y: follower.mover.y }))];
-    }
     moveFollowers(trail) {
       this.followers.forEach((follower, index) => {
         const step = followerStep({ x: follower.mover.x, y: follower.mover.y }, trail[index], { width: map.width, height: map.height, loopX, loopY });
@@ -1144,11 +1108,6 @@ export async function startMwgPlayer(canvas, project) {
         follower.sprite.visible = shown && follower.hasGraphic;
       }
       if (this.gathering) this.stepGather();
-    }
-    // Command 217 (Gather Followers): the event waits while the followers walk to the leader's cell; the player is held.
-    gatherFollowers() {
-      if (!this.followers?.length) return Promise.resolve();
-      return new Promise(resolve => { this.gathering = resolve; });
     }
     stepGather() {
       let gathered = true;
@@ -1223,7 +1182,6 @@ export async function startMwgPlayer(canvas, project) {
       if (Math.abs(dx) + Math.abs(dy) === 1) { this.facing = facingOf(dx, dy); this.mover.turnTo(dx, dy); }
       this.runEventAt(x, y, 'action');
     }
-    clearPointer() { this.pointerRoute = null; this.pointerAction = null; }
     // Whether the dash applies to this step (Game_Player.updateDashing): a click destination dashes as well.
     dashRule() {
       return isDashing({
@@ -1232,10 +1190,6 @@ export async function startMwgPlayer(canvas, project) {
         alwaysDash: this.playerOptions().alwaysDash === true,
         destination: Boolean(this.pointerRoute?.length || this.pointerAction),
       });
-    }
-    // Opening the menu: the same conditions for the Escape/X key and the gamepad's menu button.
-    menuAllowed() {
-      return !this.dialogue && !this.eventRunning && !this.menuOpen && this.rpgExtra?.system?.menuAccess !== false && !this.mover?.isMoving;
     }
     // Shortest route over the cells the player can enter, with the same rules as the keyboard.
     // mwg's `shortestPath` runs the weighted flood and walks the cheapest chain back, so the
@@ -1307,12 +1261,6 @@ export async function startMwgPlayer(canvas, project) {
       const [dx, dy] = DIRECTION_STEPS[this.facing] || [0, 0];
       const [behindX, behindY] = wrapCell(x + dx, y + dy);
       return this.runEventAt(behindX, behindY, 'action');
-    }
-    // Game_CharacterBase.increaseSteps: a step that lands on a ladder tile turns the character to face up.
-    faceUpOnLadder(x, y) {
-      if (!this.tileFlagAt(x, y, TILE_FLAG_LADDER, [0, 1, 2, 3])) return;
-      this.facing = 'up';
-      if (this.mover) this.mover.facing = 'up';
     }
     // Game_Party.onPlayerWalk / Game_Actor.executeFloorDamage: each step on a damage floor costs every fighting member
     // 10 HP (never the last one unless the database's "floor death" option is on) and flashes the screen red.
@@ -1390,14 +1338,6 @@ export async function startMwgPlayer(canvas, project) {
         } catch (error) { console.warn('MWGP autorun event failed to start; skipping it', event?.id, error); }
       }
     }
-    // MV refreshes the map when an event finishes: an autorun page whose
-    // conditions just became true (a door choice setting its switch) starts
-    // now, not only at map boot. Skipped while a cross-map transfer unloads
-    // the page, where queued runs would die anyway.
-    refreshAutorunEvents() {
-      if (this.transferring) return;
-      this.runAutorunEvents();
-    }
     runParallelEvents() {
       // This runs inside the frame loop: one corrupt event must never throw
       // into it and freeze the game. Warn and continue instead.
@@ -1409,30 +1349,6 @@ export async function startMwgPlayer(canvas, project) {
         } catch (error) { console.warn('MWGP parallel event failed to start; skipping it', event?.id, error); }
       }
     }
-    runPage(page, event = null) {
-      // Pages containing labels run as a story: passages keyed by label name,
-      // following { goto } jumps until a passage runs out. GameState is mutated
-      // in place, so switches/variables set mid-passage survive the jump.
-      this.currentTrigger = page?.trigger;
-      if (page.story) {
-        const passages = Object.fromEntries(Object.entries(page.story.passages || {}).map(([name, body]) => [name, prepareEventCommands(body, this)]));
-        const order = Array.isArray(page.story.order) ? page.story.order : Object.keys(passages);
-        this.eventQueue = this.eventQueue.then(() => { this.eventRunning = true; this.currentEvent = event; this.lockEvent(event, page); return this.runStoryLoop(passages, page.story.start || 'main', order); })
-          .catch(error => { if (!(error instanceof ExitEventSignal) && !(error instanceof BreakLoopSignal)) console.error('MWGP event failed', error); })
-          .finally(() => { this.eventRunning = false; this.currentEvent = null; this.unlockEvent(event); this.refreshEventSprites(); this.refreshAutorunEvents(); });
-        return this.eventQueue;
-      }
-      const commands = prepareEventCommands(page.commands, this);
-      // The running event is tracked so Erase Event knows which event to erase;
-      // like MV, the erased state lasts until the map reloads.
-      this.eventQueue = this.eventQueue.then(() => { this.eventRunning = true; this.currentEvent = event; this.lockEvent(event, page); return this.runBranch(commands); })
-        // Exit Event Processing / Break Loop unwind via a thrown sentinel rather than a
-        // return value, since EventRunner.run() offers no other way to stop mid-list; that
-        // is expected control flow, not a failure, so only a genuine error is logged.
-        .catch(error => { if (!(error instanceof ExitEventSignal) && !(error instanceof BreakLoopSignal)) console.error('MWGP event failed', error); })
-        .finally(() => { this.eventRunning = false; this.currentEvent = null; this.unlockEvent(event); this.refreshEventSprites(); this.refreshAutorunEvents(); });
-      return this.eventQueue;
-    }
     // Game_Event.lock / unlock: an event started by Action, Player Touch or Event Touch turns toward the player for the length of
     // its page and goes back to the direction it had (unless its page fixes the direction).
     lockEvent(event, page) {
@@ -1443,47 +1359,6 @@ export async function startMwgPlayer(canvas, project) {
       event.lockedFacing = event.facing || null;
       event.facing = facing;
       this.refreshEventSprites();
-    }
-    unlockEvent(event) {
-      if (!event || event.lockedFacing === undefined) return;
-      event.facing = event.lockedFacing || undefined;
-      delete event.lockedFacing;
-    }
-    async runStoryLoop(passages, start, order = Object.keys(passages)) {
-      // A missing passage ends the event with a warning, matching the loud
-      // degradation rule: MV would hard-error, silence would be worse.
-      let current = start, jumps = 0;
-      while (current !== undefined && jumps++ < 1000) {
-        // A malformed label cycle must not monopolize the browser thread while
-        // the hard jump cap is being approached.
-        if (jumps % 32 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-        if (!passages[current]) { console.warn(`MWGP story has no passage "${current}"; ending event`); return; }
-        try {
-          await this.runBranch(passages[current]);
-          const next = order.indexOf(current) + 1;
-          current = next > 0 && next < order.length ? order[next] : undefined;
-        } catch (error) {
-          if (error instanceof JumpSignal) current = error.passage;
-          else throw error;
-        }
-      }
-      if (jumps >= 1000) console.warn('MWGP story exceeded 1000 jumps without ending; stopping it');
-    }
-    async runNestedPage(page, event) {
-      if (!page) return;
-      const previousEvent = this.currentEvent;
-      this.currentEvent = event;
-      try {
-        if (page.story) {
-          const passages = Object.fromEntries(Object.entries(page.story.passages || {}).map(([name, body]) => [name, prepareEventCommands(body, this)]));
-          const order = Array.isArray(page.story.order) ? page.story.order : Object.keys(passages);
-          await this.runStoryLoop(passages, page.story.start || 'main', order);
-        } else {
-          await this.runBranch(prepareEventCommands(page.commands, this));
-        }
-      } finally {
-        this.currentEvent = previousEvent;
-      }
     }
     // MV's convertEscapeCharacters, evaluated at display time so \V[n] sees live
     // variables: \V variable, \N actor name, \P party member name, \G currency
@@ -1534,15 +1409,6 @@ export async function startMwgPlayer(canvas, project) {
         // unknown codes are dropped.
         .replace(/\\./g, '');
       return resolved.replace(/\0/g, '\\');
-    }
-    messageAnchor() {
-      return ['top', 'center', 'bottom'][Number(this.messageOptions?.position)] || 'bottom';
-    }
-    setMessageOptions(options) {
-      this.messageOptions = {
-        position: Math.max(0, Math.min(2, Number(options?.position ?? 2))),
-        frame: Number(options?.frame ?? 0)
-      };
     }
     messageBoxHeight(kind = 'normal') {
       // MV's message window shows four lines (4 x 36 + 2 x 18 padding); the skinned frame needs that room.
@@ -1650,11 +1516,6 @@ export async function startMwgPlayer(canvas, project) {
         this.commonEventDepth--;
       }
     }
-    async runCommonEventVariable(spec) {
-      let id = Number(this.gameState.variable(String(spec?.variable)) || 0);
-      if (spec?.indirect) id = Number(this.gameState.variable(String(id)) || 0);
-      await this.runCommonEvent(id);
-    }
     async runEventPage(spec) {
       const eventId = spec?.eventIdVar !== undefined
         ? Number(this.gameState.variable(String(spec.eventIdVar)) || 0)
@@ -1671,10 +1532,6 @@ export async function startMwgPlayer(canvas, project) {
       this.eventPageDepth++;
       try { await this.runNestedPage(page, this.currentEvent); }
       finally { this.eventPageDepth--; }
-    }
-    async presentChoice(command) {
-      const chosen = await this.presentDialogue({ text: command.ask || '', portrait: command.portrait, choices: command.choices || [] });
-      return this.runBranch((command.branches || [])[Number(chosen)]);
     }
     // 302 Shop Processing: Buy / Sell / Leave with quantities (shop.js).
     async openShop(spec) {
@@ -1933,32 +1790,6 @@ export async function startMwgPlayer(canvas, project) {
       await this.runBattleTroopEvents(troopId, 'start');
       try { return await runBattleFallback({ hero, enemies, canEscape: spec.canEscape === true, onTurn: () => { this.battleTurn++; return this.runBattleTroopEvents(troopId, 'turn'); } }, request => this.presentDialogue(request)); }
       finally { this.battleEnemies = null; this.battleHero = null; }
-    }
-    async runLoop(body) {
-      // MV loops are unbounded unless a Break Loop fires; the cap only guards against a
-      // malformed/never-breaking loop freezing the tab, it is not gameplay-visible.
-      // A parallel event gets one interpreter slice per frame in the engine, so its
-      // loops cannot spin five figures there — cap them low enough that an infinite
-      // parallel loop costs milliseconds instead of seconds of timer churn.
-      const cap = this.currentTrigger === 'parallel' ? 400 : 100000;
-      for (let iteration = 0; iteration < cap; iteration++) {
-        // Keep malformed or plugin-dependent loops cooperative. Without this
-        // yield, even the safety cap would still freeze input/rendering first.
-        if (iteration > 0 && iteration % 100 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-        try {
-          await this.runBranch(body);
-        } catch (error) {
-          if (error instanceof BreakLoopSignal) return;
-          throw error;
-        }
-      }
-      if (cap >= 100000) console.warn('MWGP loop exceeded 100000 iterations without a Break Loop; stopping it');
-    }
-    copyVariable(state, command) {
-      const value = command.random
-        ? Math.floor(Math.random() * (command.random[1] - command.random[0] + 1)) + command.random[0]
-        : state.game.variable(command.variable);
-      state.game.setVariable(command.copyVariable, value);
     }
     async modifyVariable(state, command) {
       const spec = command.modifyVariable || {};
@@ -2264,46 +2095,6 @@ export async function startMwgPlayer(canvas, project) {
         state.game.setVariable(target, value);
       }
     }
-    async evalScriptOperand(script, state) {
-      // Control Set > Script: the raw eval result (not a truthiness test), so
-      // strings assign as strings exactly like the engine's operateVariable.
-      // Failures read as 0 with a loud warning, matching the engine's catch
-      // (which resets the variable to 0) instead of aborting the event.
-      try {
-        const value = script?.async && this.rgss.evaluateValueAsync ? await this.rgss.evaluateValueAsync(script, state, this.currentEvent) : this.rgss.evaluateValue(script, state, this.currentEvent);
-        return value ?? 0;
-      } catch (error) {
-        console.warn('MWGP script operand failed and read as 0', script?.source ?? script, error);
-        return 0;
-      }
-    }
-    startMoveRoute(route) {
-      const key = String(route.target || 'player');
-      if (this.backgroundRoutes.has(key)) return undefined;
-      const task = this.runMoveRoute(route.target, route.steps, route)
-        .catch(error => console.error(`MWGP background movement route failed for ${key}`, error))
-        .finally(() => this.backgroundRoutes.delete(key));
-      this.backgroundRoutes.set(key, task);
-      return undefined;
-    }
-    setRouteOption(route) {
-      const target = String(route?.target || 'player');
-      const current = this.routeOptions.get(target) || {};
-      const option = String(route.option);
-      let value = route.value;
-      if (route.delta !== undefined) {
-        // Relative speed/frequency (2000/2003 move commands 28-31): speed runs 1-6 (default 4), frequency 1-8 (default 3).
-        const [base, max] = option === 'speed' ? [4, 6] : [3, 8];
-        value = Math.min(max, Math.max(1, Number(current[option] ?? base) + Number(route.delta)));
-      }
-      this.routeOptions.set(target, { ...current, [option]: value });
-      if (option === 'speed' && target === 'player') this.playerRouteSpeed = Number(value);
-      if (option === 'layer') this.refreshEventSprites();
-    }
-    eventLayerOffset(event) {
-      const layer = this.routeOptions.get(`event:${event.id}`)?.layer;
-      return layer === 0 ? -500 : layer === 2 ? 500 : 0;
-    }
     movementAction(state, spec) {
       const value = operand => operand?.variable !== undefined
         ? Number(state.game.variable(String(operand.variable)) || 0) : Number(operand?.value || 0);
@@ -2448,13 +2239,6 @@ export async function startMwgPlayer(canvas, project) {
         await new Promise(resolve => requestAnimationFrame(resolve));
       }
     }
-    // 2000/2003 Halt All Movement: every running route (the player's and the events') ends where it stands.
-    haltMovement() {
-      for (const route of [...this.activeRoutes]) { this.activeRoutes.delete(route); route.resolve(); }
-    }
-    setRouteThrough(route) {
-      this.routeThrough.set(String(route.target || 'player'), route.value === true);
-    }
     refreshPartyVisuals({ refreshLeader = true } = {}) {
       if (refreshLeader) {
         const leaderId = Number(this.rpgExtra.party?.[0] || 0);
@@ -2508,83 +2292,6 @@ export async function startMwgPlayer(canvas, project) {
       if (!event || !route.image?.name) { console.warn('MWGP movement route image target is unavailable', target); return; }
       event.routeImage = { ...route.image };
       this.refreshEventSprites();
-    }
-    async runMoveRoute(target, steps, options = {}) {
-      // A route with script or transparency steps runs as segments: movement chunks through
-      // the library runner, script steps through the script runtime, transparency steps applied
-      // to the route's sprite, in order (and around again when the route repeats). The runner
-      // itself has no such step, so a mixed route cannot be one runner.
-      const segments = routeSegments(steps);
-      if (segments.some(segment => segment.script || segment.transp !== undefined || segment.addMove || segment.addFace || segment.addJump || segment.addToggle || segment.addSetting || segment.addSwitch || segment.addGraphic || segment.addSound || segment.routeOption || segment.routeThrough || segment.routeImage || segment.routeSwitch || segment.sound)) {
-        const generation = this.routeGeneration || 0;
-        const transparentTarget = target === 'self' && this.currentEvent ? `event:${this.currentEvent.id}` : target;
-        const read = operand => Math.trunc(Number(operand.variable !== undefined ? this.gameState.variable(String(operand.variable))
-          : operand.variableVariable !== undefined ? this.gameState.variable(String(this.gameState.variable(String(operand.variableVariable)))) : operand.value) || 0);
-        const directionStep = direction => ({
-          0: { dx: 0, dy: -1 }, 1: { dx: 1, dy: 0 }, 2: { dx: 0, dy: 1 }, 3: { dx: -1, dy: 0 },
-          4: { dx: 1, dy: -1 }, 5: { dx: 1, dy: 1 }, 6: { dx: -1, dy: 1 }, 7: { dx: -1, dy: -1 },
-          8: { random: true }, 9: { toward: true }, 10: { away: true }, 11: { forward: true },
-        })[direction];
-        const facings = ['up', 'right', 'down', 'left', 'right90', 'left90', 'around', 'random', 'random', 'toward', 'away'];
-        do {
-          for (const segment of segments) {
-            if ((this.routeGeneration || 0) !== generation) return;
-            if (segment.script) await this.runScript(segment.script, { game: this.gameState });
-            else if (segment.transp !== undefined) this.setTransparent({ target: transparentTarget, value: segment.transp });
-            else if (segment.addMove) {
-              const direction = read(segment.addMove.direction), count = read(segment.addMove.count), step = directionStep(direction);
-              if (!step || count < 0 || count > 256) { console.warn('MWGP AddMoveRoute has an invalid direction or count', segment.addMove); await new Promise(resolve => requestAnimationFrame(resolve)); continue; }
-              await this.runRouteSegment(target, Array.from({ length: count }, () => step), { ...options, segmented: true });
-            }
-            else if (segment.addFace) {
-              const turn = facings[read(segment.addFace)];
-              if (!turn) { console.warn('MWGP AddMoveRoute has an invalid facing', segment.addFace); await new Promise(resolve => requestAnimationFrame(resolve)); continue; }
-              await this.runRouteSegment(target, [{ turn }], { ...options, segmented: true });
-            }
-            else if (segment.addJump) await this.runRouteSegment(target, [{ jump: { dx: read(segment.addJump.dx), dy: read(segment.addJump.dy) } }], { ...options, segmented: true });
-            else if (segment.addToggle) {
-              const type = read(segment.addToggle.type), enabled = read(segment.addToggle.value) !== 0;
-              if (type === 1) this.setRouteOption({ target, option: 'directionFix', value: enabled });
-              else if (type === 2) this.setRouteThrough({ target, value: enabled });
-              else if (type === 3) this.setRouteOption({ target, option: 'walkAnimation', value: !enabled });
-              else console.warn('MWGP AddMoveRoute has an unsupported toggle', segment.addToggle);
-            }
-            else if (segment.addSetting) {
-              const type = read(segment.addSetting.type), value = read(segment.addSetting.value);
-              if (type === 0) this.setRouteOption({ target, option: 'speed', value: Math.max(1, Math.min(6, value + 4)) });
-              else if (type === 1) this.setRouteOption({ target, option: 'frequency', value: Math.max(1, Math.min(8, value)) });
-              else if (type === 2) this.setTransparent({ target, value: value !== 0 });
-              else console.warn('MWGP AddMoveRoute has an unsupported setting', segment.addSetting);
-            }
-            else if (segment.addSwitch) this.gameState.setSwitch(String(read(segment.addSwitch.id)), read(segment.addSwitch.value) !== 0);
-            else if (segment.addGraphic) {
-              const graphic = segment.addGraphic;
-              const name = graphic.name?.variable !== undefined ? String(this.rpgExtra.strings?.[Math.trunc(Number(this.gameState.variable(String(graphic.name.variable))))] || '') : graphic.name?.value;
-              const index = read(graphic.index);
-              if (!name) console.warn('MWGP AddMoveRoute graphic name is empty', graphic);
-              else this.setRouteImage({ target, image: { name, index, direction: 2, pattern: 1 } });
-            }
-            else if (segment.addSound) {
-              const sound = segment.addSound;
-              const name = sound.name?.variable !== undefined ? String(this.rpgExtra.strings?.[Math.trunc(Number(this.gameState.variable(String(sound.name.variable))))] || '') : sound.name?.value;
-              if (name) this.playSound({ name, volume: read(sound.volume), pitch: read(sound.pitch), pan: read(sound.pan) });
-              else console.warn('MWGP AddMoveRoute sound name is empty', sound);
-            }
-            else if (segment.routeOption) this.setRouteOption(segment.routeOption);
-            else if (segment.routeThrough) this.setRouteThrough(segment.routeThrough);
-            else if (segment.routeImage) this.setRouteImage(segment.routeImage);
-            else if (segment.routeSwitch) this.gameState.setSwitch(String(segment.routeSwitch.id), segment.routeSwitch.value === true);
-            else if (segment.sound) this.playSound(segment.sound);
-            else await this.runRouteSegment(target, segment.steps, { ...options, segmented: true });
-            // These route effects are synchronous, but RPG Maker consumes route
-            // commands over map updates. Yield so repeated effect-only routes do
-            // not spin forever in one JavaScript task.
-            if (!segment.steps) await new Promise(resolve => requestAnimationFrame(resolve));
-          }
-        } while (options.repeat === true);
-        return;
-      }
-      return this.runRouteSegment(target, steps, options);
     }
     runRouteSegment(target, steps, options = {}) {
       const isPlayer = target === 'player';
@@ -2765,21 +2472,6 @@ export async function startMwgPlayer(canvas, project) {
         if (runner.done && !mover.isMoving) { this.activeRoutes.delete(route); route.resolve(); }
       }
     }
-    turnPlayer(direction) {
-      const vectors = { down: [0, 1], left: [-1, 0], right: [1, 0], up: [0, -1] };
-      const order = ['up', 'right', 'down', 'left'];
-      const at = order.indexOf(this.facing);
-      let facing = direction;
-      if (direction === 'around') facing = order[(at + 2) % 4];
-      else if (direction === 'left90') facing = order[(at + 3) % 4];
-      else if (direction === 'right90') facing = order[(at + 1) % 4];
-      else if (direction === 'random') facing = order[Math.floor(Math.random() * 4)];
-      // toward/away are degenerate for a player-target route (the target is the
-      // player itself), so the facing is kept.
-      else if (direction === 'toward' || direction === 'away') facing = this.facing;
-      const vector = vectors[facing];
-      if (vector) { this.facing = facing; this.mover?.turnTo(...vector); }
-    }
     turnRoute(route) {
       if (!route || route.target === 'player') { this.turnPlayer(route?.direction || route); return; }
       const eventId = String(route.target || '').startsWith('event:') ? String(route.target).slice(6) : '';
@@ -2859,22 +2551,6 @@ export async function startMwgPlayer(canvas, project) {
       if (map.autoplayBgm !== false && map.bgm) this.audio.playBgm(track(map.bgm));
       if (map.autoplayBgs === true && map.bgs) this.audio.playBgs(track(map.bgs));
     }
-    playSound(sound) { this.audio?.playSe(sound); }
-    stopSound() { this.audio?.stopSe(); }
-    playTrack(kind, track) { if (kind === 'bgs') this.audio?.playBgs(track); else this.audio?.playBgm(track); }
-    saveBgm(both = false) {
-      // MV's Save BGM memorizes the BGM; XP's Memorize BGM/BGS memorizes both.
-      this.audio?.saveBgm();
-      if (both) this.audio?.saveBgs();
-    }
-    resumeBgm(both = false) {
-      this.audio?.replayBgm();
-      if (both) this.audio?.replayBgs();
-    }
-    playMe(me) { this.audio?.playMe(me); }
-    unimplementedScene(scene) {
-      console.warn(`MWGP open-${scene} has no player scene; the menu/save UI does not exist outside RPG Maker`);
-    }
     // The full menu (Item / Skill / Equip / Status / Save / Options / Game End, src/player/menu.js) when the project
     // has the MV/MZ database; the small Save/Close box below otherwise (XP conversions carry no database).
     // Window_MapName: the map's display name fades in across the top on a transfer or a new game, holds for about two
@@ -2927,18 +2603,6 @@ export async function startMwgPlayer(canvas, project) {
       for (const eventId of menuCommonEvents) await this.runCommonEvent(eventId);
       return 'close';
     }
-    // ConfigManager-style options that persist across sessions (localStorage), shared with the title screen.
-    playerOptions() {
-      if (this._playerOptions) return this._playerOptions;
-      let saved = {};
-      try { saved = JSON.parse(globalThis.localStorage?.getItem('mwgp.options') || '{}') || {}; } catch { saved = {}; }
-      this._playerOptions = { alwaysDash: saved.alwaysDash === true, commandRemember: saved.commandRemember === true };
-      return this._playerOptions;
-    }
-    setPlayerOption(key, value) {
-      this.playerOptions()[key] = value;
-      try { globalThis.localStorage?.setItem('mwgp.options', JSON.stringify(this._playerOptions)); } catch { /* storage unavailable */ }
-    }
     // Options: the audio mixer (master / BGM / BGS / ME / SE, cycling 0-100 %, plus mute) and Always Dash.
     async optionsMenu(present) {
       if (!this.audio) {
@@ -2990,10 +2654,6 @@ export async function startMwgPlayer(canvas, project) {
       const to = { x: this.cameraPan.x + vector[0] * distance * tileSize, y: this.cameraPan.y + vector[1] * distance * tileSize };
       if (!(duration > 0) || !distance) { this.cameraPan = to; this.panTween = null; this.updateCamera(); return Promise.resolve(); }
       return this.startPanTween(to, duration, command.wait === true);
-    }
-    // A called common event whose list has labels: its passages run as a story of their own inside the calling event.
-    runInlineStory(story) {
-      return this.runNestedPage({ story }, this.currentEvent);
     }
     // 2000/2003 Flash Sprite: a coloured, additive copy of the character's sprite that fades out over the duration (colour and
     // strength run 0-31).
@@ -3329,15 +2989,6 @@ export async function startMwgPlayer(canvas, project) {
       else { second.x = x; second.y = y; }
       this.updateCamera();
     }
-    playBgm(track) { this.playTrack('bgm', track); }
-    playBgs(track) { this.playTrack('bgs', track); }
-    fadeoutBgm({ duration }) { this.audio?.fadeOutBgm(duration); }
-    fadeoutBgs({ duration }) { this.audio?.fadeOutBgs(duration); }
-    resolveAmount(state, amount) {
-      if (typeof amount === 'number') return amount;
-      const value = state.game.variable(String(amount.variable));
-      return amount.op === 'sub' ? -value : value;
-    }
     applyInventory(state, command) {
       const extra = this.rpgExtra;
       if (command.changeGold !== undefined) extra.gold = Math.max(0, extra.gold + this.resolveAmount(state, command.changeGold));
@@ -3391,13 +3042,6 @@ export async function startMwgPlayer(canvas, project) {
       record.hp = Math.max(0, Math.min(record.maxHp, Number(record.hp ?? record.maxHp)));
       record.mp = Math.max(0, Math.min(record.maxMp, Number(record.mp ?? record.maxMp)));
       record.dead = record.hp <= 0;
-    }
-    actorTargets(state, scope) {
-      // MV's iterateActorEx scope: 0 = entire party, 1 = one actor id,
-      // 2 = actor id read from a variable.
-      if (scope.scope === 0) return [...this.rpgExtra.party];
-      if (scope.scope === 2) return [Number(state.game.variable(String(scope.actor)))];
-      return [Number(scope.actor)];
     }
     applyActor(state, command) {
       // Only states/skills/equipment/profile are modeled: the corpus never
@@ -3536,13 +3180,6 @@ export async function startMwgPlayer(canvas, project) {
         }
       }
     }
-    changeActorText({ actor, field, text }) { this.actorRecord(actor)[field] = text; }
-    changeActorImages(spec) {
-      Object.assign(this.actorRecord(spec.actor), { characterName: spec.characterName, characterIndex: spec.characterIndex, faceName: spec.faceName, faceIndex: spec.faceIndex, battlerName: spec.battlerName });
-      const partyIndex = (this.rpgExtra.party || []).findIndex(id => Number(id) === Number(spec.actor));
-      if (partyIndex === 0) this.refreshPartyVisuals();
-      else if (partyIndex > 0) this.buildFollowers(this.world);
-    }
     // Sprite_Timer: a small dark band with the M:SS count, top right, above the map and below the windows;
     // the second timer stacks underneath while it works.
     showTimer(id = 0) {
@@ -3562,8 +3199,6 @@ export async function startMwgPlayer(canvas, project) {
         this.updateTimerDisplay(id, true);
       } catch { this.timerBoxes[id] = null; }
     }
-    // 206 Get on/off Vehicle, the same action as pressing the vehicle key facing one.
-    boardVehicle() { this.tryVehicleAction(); }
     // 261 Play Movie: a full-screen <video> over the canvas, awaited to its end. A missing file or a blocked
     // playback resolves at once with a warning, so an event never hangs on it. A click skips it.
     playMovie({ name }) {
@@ -3700,24 +3335,6 @@ export async function startMwgPlayer(canvas, project) {
     }
     // Game_Party.maxBattleMembers: 4 in the engine; a project or plugin setting (`system.maxBattleMembers`) may raise it.
     maxBattleMembers() { return Math.max(1, Number(this.rpgExtra.system?.maxBattleMembers ?? project.database?.system?.maxBattleMembers ?? 4)); }
-    // 354 Return to Title Screen.
-    returnToTitle() {
-      try { this.saves.delete('runtime-transition'); } catch { /* headless */ }
-      const url = new URL(globalThis.location.href); url.search = ''; url.searchParams.set('id', new URLSearchParams(globalThis.location.search).get('id') || '');
-      globalThis.location.href = url.toString();
-    }
-    setTransparent(transparent) {
-      // MV draws a transparent player at reduced opacity rather than hiding it.
-      // Route opacity steps (code 42) carry an exact alpha instead of the flag.
-      const target = transparent && typeof transparent === 'object' ? String(transparent.target || 'player') : 'player';
-      const value = transparent && typeof transparent === 'object' ? transparent.value : transparent;
-      const alpha = typeof value === 'number' ? Math.max(0, Math.min(1, value)) : (value ? 160 / 255 : 1);
-      if (target === 'player') { if (this.player) this.player.alpha = alpha; return; }
-      const eventId = target.startsWith('event:') ? target.slice(6) : '';
-      const item = (this.eventSprites || []).find(entry => String(entry.event.id) === eventId);
-      this.eventAlpha.set(eventId, alpha);
-      if (item) item.sprite.alpha = alpha;
-    }
     // EasyRPG Destroy Map Event: the same removal as Erase Event, for the event named by id (or by a variable's value).
     destroyMapEvent(state, spec) {
       let id = spec.idVar !== undefined ? Number(state.game.variable(spec.idVar)) : Number(spec.id);
@@ -3725,51 +3342,6 @@ export async function startMwgPlayer(canvas, project) {
       const event = (mapEntry?.mwgEvents || []).find(candidate => Number(candidate.id) === id);
       if (!event) { console.warn(`MWGP destroyMapEvent: no event ${id} on this map; skipping`); return; }
       this.eraseEvent(event);
-    }
-    eraseEvent(target) {
-      const event = target || this.currentEvent;
-      if (!event || this.erasedEvents.has(event.id)) return;
-      this.erasedEvents.add(event.id);
-      const index = (this.eventSprites || []).findIndex(item => item.event === event);
-      if (index >= 0) {
-        const [item] = this.eventSprites.splice(index, 1);
-        this.stage.removeChild(item.sprite);
-        item.sprite.destroy();
-      }
-    }
-    // Event-script Ruby (XP/VX/Ace) that the converter transpiled to JS; see rgss-script.js.
-    async runScript(script, state) {
-      const result = await this.rgss.run(script, state, this.currentEvent);
-      await this.runGameSceneRequest();
-      return result;
-    }
-    // A scene the game's own script asked for (`$scene = Scene_Menu.new`):
-    // run its main loop with the map paused underneath (its Sprites and
-    // Windows draw on the RGSS screen, its Input reads the keyboard probe).
-    // Returning to a Scene_Map, or a scene that fails, lands back on the map.
-    async runGameSceneRequest() {
-      if (this.gameSceneRunning) return;
-      const request = this.rgss.takeSceneRequest?.();
-      if (!request) return;
-      const name = request?.constructor?.name || '';
-      if (/map/i.test(name)) return;
-      this.gameSceneRunning = true;
-      this.gameScene = request;
-      try { await request.main(); }
-      catch (error) { console.warn(`MWGP game scene ${name || '(unnamed)'} failed; returning to the map`, error); }
-      finally { this.gameScene = null; this.gameSceneRunning = false; }
-      return this.runGameSceneRequest();
-    }
-    evalScriptCondition(script, state) { return script?.async && this.rgss.evaluateAsync ? this.rgss.evaluateAsync(script, state, this.currentEvent) : this.rgss.evaluate(script, state, this.currentEvent); }
-    pluginCommand(command, state) {
-      // The game's own plugins: MV's `Game_Interpreter#pluginCommand` chain, or the MZ command the named plugin registered.
-      if (this.rgss.pluginCommand?.(command?.name, command?.args, state, this.currentEvent, { plugin: command?.plugin, params: command?.params })) return;
-      this.unsupportedCommand('pluginCommand', command?.raw || command);
-    }
-    unsupportedCommand(kind, detail) {
-      // MV script/plugin commands execute RPG Maker's own Ruby/JS context, which
-      // a converted manifest cannot carry: warn loudly instead of pretending.
-      console.warn(`MWGP ${kind} is not playable without RPG Maker and was skipped`, detail);
     }
     showBalloon(command) {
       const origin = this.overlayTarget(command.target);
@@ -3930,39 +3502,11 @@ export async function startMwgPlayer(canvas, project) {
         if (slot > 0) this.flashTitle(`✓ Saved (file ${slot})`);
       } catch (error) { console.error('MWGP save failed', error); this.flashTitle('✗ Save failed — see console (F12)'); }
     }
-    // MV counts every successful save on `$gameSystem._saveCount` and events
-    // gate on it (Karryn's door scene loops its save prompt until the count is
-    // nonzero). evaluateValue snapshots the engine synchronously, so the count
-    // rides inside the save written above and across transfers like the engine.
-    noteEngineSave() {
-      if (!this.rgss || this.engineSaveCounted === false) return;
-      const count = { game: this.gameState };
-      const probe = this.rgss.evaluateValue({ source: 'typeof $gameSystem', mv: true, js: "return (typeof $gameSystem !== 'undefined' && $gameSystem) ? 1 : 0;" }, count, this.currentEvent);
-      if (!probe) { this.engineSaveCounted = false; return; }
-      this.engineSaveCounted = true;
-      this.rgss.evaluateValue({ source: '$gameSystem._saveCount = ($gameSystem._saveCount || 0) + 1;', mv: true, js: 'return ($gameSystem._saveCount = ($gameSystem._saveCount || 0) + 1);' }, count, this.currentEvent);
-    }
-    // MV's Open Save Screen (code 352) shows the file window: the player picks
-    // a slot and cancelling saves nothing. Never a silent write to the last slot.
-    async promptSaveGame() {
-      const slot = await this.pickSlot(request => this.presentDialogue(request), { forSave: true });
-      if (slot) this.saveGame(slot);
-    }
-    // 2000/2003 Open Load Menu (code 5001): the same file window as MV 352; cancelling loads nothing.
-    async promptLoadGame() {
-      const slot = await this.pickSlot(request => this.presentDialogue(request), { forSave: false });
-      if (slot) this.loadGame(slot);
-    }
     // ---- save files: SLOT_COUNT numbered slots, each with a one-line summary ---------------------------------
     slotLeader() {
       const id = Number((this.rpgExtra.party || [])[0]);
       const actor = project.database?.actors?.[id];
       return actor ? { name: actor.name, level: Number(this.rpgExtra.actors?.[String(id)]?.level || actor.initialLevel || 1), hp: Number(this.rpgExtra.actors?.[String(id)]?.hp || 0) } : null;
-    }
-    savedSlots() {
-      const slots = new Map();
-      try { for (const item of this.saves.list()) { const match = /^slot-(\d+)$/.exec(item.slot); if (match) slots.set(Number(match[1]), item); } } catch { /* headless */ }
-      return slots;
     }
     slotLabel(slot, item) {
       if (!item) return `File ${slot}: —`;
@@ -4044,7 +3588,7 @@ export async function startMwgPlayer(canvas, project) {
       this.windows?.destroy();
     }
   };
-  installMethods(PlayerScene.prototype, pictureMethods, maniacMethods, battleMethods, effectMethods);
+  installMethods(PlayerScene.prototype, pictureMethods, maniacMethods, battleMethods, effectMethods, movementMethods, eventMethods, systemMethods);
   // What the scene cache needs to know about a built map. The class is reusable: entering it again only has to place the
   // player and start the events from their initial state; its atlases are freed when the cache lets it go.
   PlayerScene.cacheKey = `${Number(mapEntry.id)}:${params.has('tileset') ? params.get('tileset') : 'map'}`;
@@ -4334,84 +3878,6 @@ export function transferTargetsOfPage(page) {
   return targets;
 }
 
-// A converted route split where its script steps fall: consecutive movement
-// descriptors group into runner segments, each script step stands alone.
-// Pure so tests can pin the split; the scene runs the segments in order.
-export function routeSegments(steps) {
-  const segments = [];
-  let chunk = [];
-  for (const step of steps || []) {
-    if (step?.script !== undefined || step?.addMove || step?.addFace || step?.addJump || step?.addToggle || step?.addSetting || step?.addSwitch || step?.addGraphic || step?.addSound || step?.routeOption || step?.routeThrough || step?.routeImage || step?.routeSwitch || step?.sound) {
-      if (chunk.length) { segments.push({ steps: chunk }); chunk = []; }
-      if (step.script !== undefined) segments.push({ script: step.script });
-      else if (step.addMove) segments.push({ addMove: step.addMove });
-      else if (step.addFace) segments.push({ addFace: step.addFace });
-      else if (step.addJump) segments.push({ addJump: step.addJump });
-      else if (step.addToggle) segments.push({ addToggle: step.addToggle });
-      else if (step.addSetting) segments.push({ addSetting: step.addSetting });
-      else if (step.addSwitch) segments.push({ addSwitch: step.addSwitch });
-      else if (step.addGraphic) segments.push({ addGraphic: step.addGraphic });
-      else if (step.addSound) segments.push({ addSound: step.addSound });
-      else if (step.routeOption) segments.push({ routeOption: step.routeOption });
-      else if (step.routeThrough) segments.push({ routeThrough: step.routeThrough });
-      else if (step.routeImage) segments.push({ routeImage: step.routeImage });
-      else if (step.routeSwitch) segments.push({ routeSwitch: step.routeSwitch });
-      else segments.push({ sound: step.sound });
-    } else if (step && step.transp !== undefined) {
-      // A transparency step stands alone: the scene applies the alpha between movement chunks.
-      if (chunk.length) { segments.push({ steps: chunk }); chunk = []; }
-      segments.push({ transp: step.transp });
-    } else if (step) chunk.push(step);
-  }
-  if (chunk.length) segments.push({ steps: chunk });
-  return segments;
-}
-
-// The converter's move-step descriptors as MoveRouteRunner steps. `aim` answers where "the player" is for toward/away
-// (null for a route with nothing to aim at, which drops those steps). A step it does not know is dropped.
-export function toRouteSteps(steps, aim = null) {
-  const out = [];
-  for (const step of steps || []) {
-    if (!step || typeof step !== 'object') continue;
-    if (step.transp !== undefined) continue;   // applied as a route segment, not a runner step
-    if (step.wait !== undefined) out.push({ wait: Math.max(0, Number(step.wait) || 0) });
-    else if (step.turn) {
-      if (step.turn === 'toward' || step.turn === 'away') { if (aim) out.push({ turn: step.turn, target: aim }); }
-      else out.push({ turn: step.turn });
-    }
-    else if (Number.isFinite(step.dx) && Number.isFinite(step.dy)) out.push({ step: { dx: step.dx, dy: step.dy } });
-    else if (step.jump && Number.isFinite(step.jump.dx) && Number.isFinite(step.jump.dy)) out.push({ jump: { dx: step.jump.dx, dy: step.jump.dy } });
-    // MV picks a random cardinal direction; diagonals never come out of random.
-    else if (step.random) out.push({ dir: 'random' });
-    else if (step.forward) out.push({ dir: 'forward' });
-    else if (step.backward) out.push({ dir: 'backward' });
-    else if ((step.toward || step.away) && aim) out.push({ dir: step.toward ? 'toward' : 'away', target: aim });
-  }
-  return out;
-}
-
-// Tiling origin in px for one parallax axis: full map-scroll rate for `!`
-// zero-parallax images, half rate for loop flags, screen-fixed otherwise.
-// Scroll and drift arrive in tiles; tilePx scales back to px, the same
-// `Game_Map.parallaxOx` maths the engine uses.
-export function tileOrigin(loop, zero, scrollTiles, driftTiles, tilePx) {
-  if (zero) return (scrollTiles + driftTiles) * tilePx;
-  if (loop) return (scrollTiles + driftTiles) * tilePx / 2;
-  return 0;
-}
-
-class BreakLoopSignal extends Error {}
-class ExitEventSignal extends Error {}
-// Thrown by a prepared { goto } marker (see prepareEventCommands) and caught by
-// the story driver below. A dedicated signal rather than the runner's own goto
-// handling because run() throws on goto instead of running it.
-export class JumpSignal extends Error {
-  constructor(passage) {
-    super(`jump to passage "${passage}"`);
-    this.passage = passage;
-  }
-}
-
 // Starting equipment from a database actor row: converters store the five
 // loadout ids as numbers (weapon, shield, armor, helmet, accessory), which
 // become record slots 1-5; any other shape (MV objects, missing) seeds
@@ -4422,351 +3888,6 @@ export function startingEquips(actor) {
     if (typeof itemId === 'number' && itemId > 0 && index < 5) equips[String(index + 1)] = { id: itemId, kind: index === 0 ? 'weapon' : 'armor' };
   }
   return equips;
-}
-
-// Game-data variable operands resolved from player-held state (no engine
-// needed): inventory counts, the player's live position, party membership,
-// and the counters the engine's "Other" game data exposes (map, gold,
-// party size, steps, playtime, timer, save/battle/win/escape count).
-// Pure so tests can pin it; the scene
-// method passes live mover/map context. Unknown kinds read as 0 with a loud
-// warning instead of aborting the event.
-export function resolveGameDataOperand(extra, context, spec) {
-  const store = { itemCount: 'items', weaponCount: 'weapons', armorCount: 'armors' }[spec?.kind];
-  if (store) return Number(extra?.[store]?.[String(spec.id)] || 0);
-  if (spec?.kind === 'unifiedItemCount') {
-    const id = Number(spec.id), itemKind = Number(context?.itemKinds?.[String(id)] || 0);
-    if (spec.equipped) return (extra?.party || []).reduce((count, actorId) => count + Object.values(extra?.actors?.[String(actorId)]?.equips || {}).filter(equip => Number(equip?.id) === id).length, 0);
-    const inventory = itemKind === 1 ? extra?.weapons : itemKind >= 2 && itemKind <= 5 ? extra?.armors : extra?.items;
-    return Number(inventory?.[String(id)] || 0);
-  }
-  if (spec?.kind === 'equippedItemCount') {
-    const itemId = Number(spec.id);
-    return (extra?.party || []).reduce((count, actorId) => {
-      const equips = extra?.actors?.[String(actorId)]?.equips || {};
-      return count + Object.values(equips).filter(equip => Number(equip?.id) === itemId).length;
-    }, 0);
-  }
-  switch (spec?.kind) {
-    case 'playerX': return Number(context?.playerX ?? 0);
-    case 'playerY': return Number(context?.playerY ?? 0);
-    case 'event': return Number(context?.eventData?.(spec.id, spec.sub) ?? 0);
-    case 'partyMember': return Number(extra?.party?.[Number(spec.index)] ?? 0);
-    case 'mapId': return Number(context?.mapId ?? 0);
-    case 'partySize': return (extra?.party || []).length;
-    case 'gold': return Number(extra?.gold || 0);
-    case 'steps': return Number(extra?.steps || 0);
-    case 'playtime': return Math.floor(Number(extra?.playtime || 0));
-    case 'timer': return extra?.timer ? Math.ceil(Number(extra.timer.seconds || 0)) : 0;
-    case 'saveCount': return Number(extra?.saveCount || 0);
-    case 'battleCount': return Number(extra?.battleCount || 0);
-    case 'winCount': return Number(extra?.winCount || 0);
-    case 'escapeCount': return Number(extra?.escapeCount || 0);
-    case 'defeatCount': return Number(extra?.defeatCount || 0);
-    case 'timer2': return extra?.timer2 ? Math.ceil(Number(extra.timer2.seconds || 0)) : 0;
-    case 'frameCount': return Number(extra?.frameCount || 0);
-    case 'systemDate': { const now = new Date(); return (now.getFullYear() % 100) * 10000 + (now.getMonth() + 1) * 100 + now.getDate(); }
-    case 'systemTime': { const now = new Date(); return now.getHours() * 10000 + now.getMinutes() * 100 + now.getSeconds(); }
-    case 'actor': { // 2000/2003 actor-stat operand: read through the scene so the database params resolve
-      if (typeof context?.actorStat !== 'function') { console.warn('MWGP actor game-data operand has no resolver; reading 0', spec); return 0; }
-      return Number(context.actorStat(spec.actor, spec.sub) ?? 0);
-    }
-    case 'enemy': {
-      if (typeof context?.enemyStat !== 'function') { console.warn('MWGP enemy game-data operand has no resolver; reading 0', spec); return 0; }
-      return Number(context.enemyStat(spec.index, spec.sub) ?? 0);
-    }
-    case 'partyActor': {
-      if (typeof context?.partyActorStat !== 'function') { console.warn('MWGP party-member game-data operand has no resolver; reading 0', spec); return 0; }
-      return Number(context.partyActorStat(spec.index, spec.sub) ?? 0);
-    }
-    default: console.warn('MWGP game-data operand is not playable without RPG Maker and read as 0', spec); return 0;
-  }
-}
-
-// Exported for tools/test-smoke.mjs: the module has no imports and no
-// top-level side effects, so Node can import it and drive this function with
-// a stub scene. The browser entry point is unaffected (it uses startMwgPlayer).
-// A picture placed "by variables" (2000/2003): the position is read when the command runs.
-const withVariablePosition = (state, spec) => spec.xVar === undefined ? spec : { ...spec, x: Number(state.game.variable(String(spec.xVar)) ?? 0), y: Number(state.game.variable(String(spec.yVar)) ?? 0) };
-
-export function prepareEventCommands(commands, scene) {
-  // A malformed list (hand-edited manifest, corrupt data) must never throw
-  // synchronously into the caller's frame loop: warn loudly and run nothing.
-  // A missing list is the normal "no else branch" shape older manifests omit,
-  // not corruption: run nothing without the warning.
-  if (commands === undefined) return [];
-  if (!Array.isArray(commands)) {
-    console.warn('MWGP event list is not an array; skipping it', commands);
-    return [];
-  }
-  const prepared = commands.map(command => {
-    // A null/non-object entry would break EventRunner.run the same way: warn
-    // loudly and replace it with a no-op instead of throwing.
-    if (!command || typeof command !== 'object') {
-      console.warn('MWGP event command is malformed; skipping it', command);
-      return { call: () => {} };
-    }
-    if (command.if?.script) return { call: async state => {
-      const matches = await scene.evalScriptCondition(command.if.script, state);
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.operator) return { call: async state => {
-      const condition = command.if;
-      const left = Number(state.game.variable(String(condition.variable)) || 0);
-      const right = condition.compareVariable !== undefined
-        ? Number(state.game.variable(String(condition.compareVariable)) || 0)
-        : Number(condition.value || 0);
-      const matches = { eq: left === right, neq: left !== right, gte: left >= right, lte: left <= right, gt: left > right, lt: left < right }[condition.operator] === true;
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    // Conditions over player-held state (party, facing, gold, inventory) have no
-    // upstream equivalent, so they evaluate here against scene.rpgExtra instead
-    // of reaching EventRunner, which only understands switch/variable shapes.
-    if (command.if?.vehicle !== undefined) return { call: async state => {
-      const matches = scene.activeVehicle === command.if.vehicle;
-      return scene.runBranch(matches ? command.then : command.else);
-    } };
-    if (command.if?.partyMember !== undefined) return { call: async state => {
-      const matches = (scene.rpgExtra?.party || []).includes(Number(command.if.partyMember));
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.facing !== undefined) return { call: async state => {
-      const matches = scene.facing === command.if.facing;
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.eventFacing !== undefined) return { call: async state => {
-      const matches = (scene.currentEvent?.facing || 'down') === command.if.eventFacing;
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.gold) return { call: async state => {
-      const amount = Number(scene.rpgExtra?.gold || 0);
-      const value = Number(command.if.gold.value || 0);
-      const matches = { gte: amount >= value, lte: amount <= value, lt: amount < value }[command.if.gold.operator] === true;
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.item !== undefined) return { call: async state => {
-      const id = Number(command.if.item), key = String(command.if.item);
-      const owned = Number(scene.rpgExtra?.items?.[key] || 0) + Number(scene.rpgExtra?.weapons?.[key] || 0) + Number(scene.rpgExtra?.armors?.[key] || 0);
-      const equipped = (scene.rpgExtra?.party || []).reduce((n, member) => n + Object.values(scene.rpgExtra?.actors?.[String(member)]?.equips || {}).filter(e => Number(e?.id) === id).length, 0);
-      const matches = owned + equipped > 0;
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    // Actor skill/state checks read the player-held actor records without
-    // creating them (actorRecord would populate); a missing record is false,
-    // matching the engine's `if (actor)` guard for unknown ids.
-    if (command.if?.actorName) return { call: async state => {
-      const actor = scene.project?.database?.actors?.[Number(command.if.actorName.actor)];
-      const matches = !!actor && String(scene.rpgExtra?.actors?.[String(command.if.actorName.actor)]?.name ?? actor.name ?? '') === String(command.if.actorName.name || '');
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.actorClass) return { call: async state => {
-      const record = scene.rpgExtra?.actors?.[String(command.if.actorClass.actor)];
-      const actor = scene.project?.database?.actors?.[Number(command.if.actorClass.actor)];
-      const matches = Number(record?.classId ?? actor?.classId ?? 0) === Number(command.if.actorClass.classId);
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.actorWeapon) return { call: async state => {
-      const record = scene.rpgExtra?.actors?.[String(command.if.actorWeapon.actor)];
-      const matches = Object.values(record?.equips || {}).some(item => String(item?.kind || 'weapon') === 'weapon' && Number(item?.id ?? item) === Number(command.if.actorWeapon.weapon));
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.actorArmor) return { call: async state => {
-      const record = scene.rpgExtra?.actors?.[String(command.if.actorArmor.actor)];
-      const matches = Object.values(record?.equips || {}).some(item => String(item?.kind || 'armor') === 'armor' && Number(item?.id ?? item) === Number(command.if.actorArmor.armor));
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.weapon) return { call: async state => {
-      const spec = command.if.weapon;
-      const owned = Number(scene.rpgExtra?.weapons?.[String(spec.id)] || 0) > 0;
-      const equipped = spec.includeEquipped === true && Object.values(scene.rpgExtra?.actors || {}).some(record => Object.values(record?.equips || {}).some(item => String(item?.kind || 'weapon') === 'weapon' && Number(item?.id ?? item) === Number(spec.id)));
-      await scene.runBranch(prepareEventCommands(owned || equipped ? command.then : command.else, scene));
-    } };
-    if (command.if?.armor) return { call: async state => {
-      const spec = command.if.armor;
-      const owned = Number(scene.rpgExtra?.armors?.[String(spec.id)] || 0) > 0;
-      const equipped = spec.includeEquipped === true && Object.values(scene.rpgExtra?.actors || {}).some(record => Object.values(record?.equips || {}).some(item => String(item?.kind || 'armor') === 'armor' && Number(item?.id ?? item) === Number(spec.id)));
-      await scene.runBranch(prepareEventCommands(owned || equipped ? command.then : command.else, scene));
-    } };
-    if (command.if?.actorStat) return { call: async state => {
-      const { actor, stat, min } = command.if.actorStat;
-      const record = scene.actorRecord(actor);   // the record a battle or the menu would use: level and HP of a fresh actor included
-      const value = stat === 'hp' ? Number(record.hp ?? 0) : Number(record.level ?? 1);
-      await scene.runBranch(prepareEventCommands(value >= Number(min) ? command.then : command.else, scene));
-    } };
-    if (command.if?.actorSkill) return { call: async state => {
-      const record = scene.rpgExtra?.actors?.[String(command.if.actorSkill.actor)];
-      const matches = (record?.skills || []).includes(Number(command.if.actorSkill.skill));
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.enemyAlive) return { call: async state => {
-      const enemy = scene.battleEnemies?.[Number(command.if.enemyAlive.index)];
-      await scene.runBranch(prepareEventCommands(enemy && enemy.appeared !== false && enemy.hp > 0 ? command.then : command.else, scene));
-    } };
-    if (command.if?.enemyState) return { call: async state => {
-      const enemy = scene.battleEnemies?.[Number(command.if.enemyState.index)];
-      await scene.runBranch(prepareEventCommands(enemy?.hasState?.(Number(command.if.enemyState.state)) ? command.then : command.else, scene));
-    } };
-    if (command.if?.timer) return { call: async () => {
-      const timer = scene.rpgExtra?.[Number(command.if.timer.id) >= 1 ? 'timer2' : 'timer'];
-      const seconds = timer ? Math.ceil(timer.seconds) : 0;
-      const matches = command.if.timer.atLeast ? seconds >= command.if.timer.seconds : seconds <= command.if.timer.seconds;
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    if (command.if?.actorState) return { call: async state => {
-      const record = scene.rpgExtra?.actors?.[String(command.if.actorState.actor)];
-      const matches = (record?.states || []).includes(Number(command.if.actorState.state));
-      await scene.runBranch(prepareEventCommands(matches ? command.then : command.else, scene));
-    } };
-    // Convert-time unsupported marker: warn loudly and take the else-branch
-    // (false), matching what the upstream runner would do with an
-    // unrecognized shape — but visibly, never silently.
-    if (command.if?.unsupported) return { call: async state => {
-      scene.unsupportedCommand('condition', command.if.unsupported);
-      await scene.runBranch(prepareEventCommands(command.else, scene));
-    } };
-    if (command.if) return { ...command, then: prepareEventCommands(command.then, scene), ...(command.else ? { else: prepareEventCommands(command.else, scene) } : {}) };
-    if (command.loop) return { call: () => scene.runLoop(prepareEventCommands(command.loop, scene)) };
-    if (command.breakLoop) return { call: () => { throw new BreakLoopSignal(); } };
-    if (command.exitEvent) return { call: () => { throw new ExitEventSignal(); } };
-    if (command.goto !== undefined) return { call: () => { throw new JumpSignal(command.goto); } };
-    if (command.copyVariable !== undefined) return { call: state => scene.copyVariable(state, command) };
-    if (command.modifyVariable) return { call: async state => scene.modifyVariable(state, command) };
-    if (command.inputNumber) return { call: state => scene.inputNumber(state, command) };
-    if (command.inputName) return { call: state => scene.inputName(state, command) };
-    if (command.messageOptions) return { call: () => scene.setMessageOptions(command.messageOptions) };
-    if (command.mapSettings) return { call: () => scene.setMapSettings(command.mapSettings) };
-    if (command.shop) return { call: () => scene.openShop({ ...command.shop, transaction: command.shop.transaction && prepareEventCommands(command.shop.transaction, scene), noTransaction: command.shop.noTransaction && prepareEventCommands(command.shop.noTransaction, scene) }) };
-    if (command.inn) return { call: () => scene.openInn({ ...command.inn, stay: prepareEventCommands(command.inn.stay || [], scene), noStay: prepareEventCommands(command.inn.noStay || [], scene) }) };
-    if (command.weather) return { call: () => scene.setWeather(command.weather) };
-    if (command.gameOver) return { call: () => scene.gameOver() };
-    if (command.enemyFlee) return { call: () => scene.enemyFlee(command.enemyFlee) };
-    if (command.enemyAppear) return { call: () => scene.enemyAppear(command.enemyAppear) };
-    if (command.changeEnemyHp) return { call: state => scene.changeEnemyStat('changeEnemyHp', command.changeEnemyHp, state) };
-    if (command.changeEnemyMp) return { call: state => scene.changeEnemyStat('changeEnemyMp', command.changeEnemyMp, state) };
-    if (command.changeEnemyTp) return { call: state => scene.changeEnemyStat('changeEnemyTp', command.changeEnemyTp, state) };
-    if (command.changeEnemyState) return { call: () => scene.changeEnemyState(command.changeEnemyState) };
-    if (command.enemyTransform) return { call: () => scene.enemyTransform(command.enemyTransform) };
-    if (command.battle) return { call: async () => {
-      const outcome = await scene.startBattle(command.battle);
-      const branch = command.battle.branches?.[outcome];
-      if (branch) await scene.runBranch(prepareEventCommands(branch, scene));
-    } };
-    if (Array.isArray(command.branches)) return { call: () => scene.presentChoice({ ...command, branches: command.branches.map(branch => prepareEventCommands(branch, scene)), cancelBranch: command.cancelBranch && prepareEventCommands(command.cancelBranch, scene) }) };
-    if (command.transfer) return { call: state => scene.transfer(command.transfer, state) };
-    if (command.systemFlag) return { call: () => scene.setSystemFlag(command.systemFlag) };
-    if (command.gatherFollowers) return { call: () => scene.gatherFollowers() };
-    if (command.changeActorStat) return { call: state => scene.applyActorStat(state, command.changeActorStat) };
-    if (command.changeActorText) return { call: () => scene.changeActorText(command.changeActorText) };
-    if (command.changeActorImages) return { call: () => scene.changeActorImages(command.changeActorImages) };
-    if (command.timer) return { call: state => scene.setTimer(command.timer, state) };
-    if (command.maniacZoom) return { call: state => scene.maniacZoomCommand(state, command.maniacZoom) };
-    if (command.controlAtbGauge) return { call: state => scene.controlAtbGauge(state, command.controlAtbGauge) };
-    if (command.controlBattleHook) return { call: state => scene.controlBattleHook(state, command.controlBattleHook) };
-    if (command.controlMessageHook) return { call: () => scene.controlMessageHook(command.controlMessageHook) };
-    if (command.battleOptions) return { call: () => scene.battleOptions(command.battleOptions) };
-    if (command.atbGauge) return { call: state => scene.atbGauge(state, command.atbGauge) };
-    if (command.getBattleInfo) return { call: state => scene.getBattleInfo(state, command.getBattleInfo) };
-    if (command.editPicture) return { call: state => scene.editPicture(state, command.editPicture) };
-    if (command.showStringPicture) return { call: state => scene.showStringPicture(state, command.showStringPicture) };
-    if (command.controlString) return { call: state => scene.controlString(state, command.controlString) };
-    if (command.rewriteMap) return { call: state => scene.rewriteMap(state, command.rewriteMap) };
-    if (command.cloneMapEvent) return { call: state => scene.cloneMapEvent(state, command.cloneMapEvent) };
-    if (command.pathfind) return { call: state => scene.pathfind(state, command.pathfind) };
-    if (command.keyState) return { call: state => scene.keyState(state, command.keyState) };
-    if (command.destroyMapEvent) return { call: state => scene.destroyMapEvent(state, command.destroyMapEvent) };
-    if (command.getSaveInfo) return { call: state => scene.getSaveInfo(state, command.getSaveInfo) };
-    if (command.animateVariable) return { call: state => scene.animateVariable(state, command.animateVariable) };
-    if (command.waitForMovement) return { call: state => scene.waitForMovement(state, command.waitForMovement) };
-    if (command.triggerEventAt) return { call: state => scene.triggerEventAt(state, command.triggerEventAt) };
-    if (command.getGameInfo) return { call: state => scene.getGameInfo(state, command.getGameInfo) };
-    if (command.getPictureInfo) return { call: state => scene.getPictureInfo(state, command.getPictureInfo) };
-    if (command.changePictureId) return { call: () => scene.changePictureId(command.changePictureId) };
-    if (command.saveSlot) return { call: state => scene.saveSlot(state, command.saveSlot) };
-    if (command.loadSlot) return { call: state => scene.loadSlot(state, command.loadSlot) };
-    if (command.mousePosition) return { call: state => scene.mousePosition(state, command.mousePosition) };
-    if (command.substituteTile) return { call: () => scene.substituteTile(command.substituteTile) };
-    if (command.drawTilePicture) return { call: () => scene.drawTilePicture(state, command.drawTilePicture) };
-    if (command.setSwitchIndirect) return { call: state => scene.setSwitchIndirect(state, command.setSwitchIndirect) };
-    if (command.vehicleBoard) return { call: () => scene.boardVehicle() };
-    if (command.playMovie) return { call: () => scene.playMovie(command.playMovie) };
-    if (command.forceAction) return { call: () => scene.forceAction(command.forceAction) };
-    if (command.changeTileset) return { call: () => scene.changeTileset(command.changeTileset) };
-    if (command.changeParallax) return { call: () => scene.changeParallax(command.changeParallax) };
-    if (command.rotatePicture) return { call: () => scene.rotatePicture(command.rotatePicture) };
-    if (command.locationInfo) return { call: state => scene.locationInfo(state, command.locationInfo) };
-    if (command.selectItem) return { call: state => scene.selectItem(state, command.selectItem) };
-    if (command.enemyAnimation) return { call: () => scene.enemyAnimation(command.enemyAnimation) };
-    if (command.inlineStory) return { call: () => scene.runInlineStory(command.inlineStory) };
-    if (command.flashSprite) return { call: state => scene.flashSprite(command.flashSprite, state) };
-    if (command.cameraLock !== undefined) return { call: () => scene.setCameraLock(command.cameraLock) };
-    if (command.resetPan) return { call: () => scene.resetPan(command.resetPan) };
-    if (command.keyInput) return { call: state => scene.keyInput(state, command.keyInput) };
-    if (command.haltMovement) return { call: () => scene.haltMovement() };
-    if (command.abortBattle) return { call: () => scene.abortBattle() };
-    if (command.enemyRecoverAll) return { call: () => scene.enemyRecoverAll(command.enemyRecoverAll) };
-    if (command.returnToTitle) return { call: () => scene.returnToTitle() };
-    if (command.vehicleLocation) return { call: state => scene.setVehicleLocation(command.vehicleLocation, state) };
-    if (command.routeThrough) return { call: () => scene.setRouteThrough(command.routeThrough) };
-    if (command.routeOption) return { call: () => scene.setRouteOption(command.routeOption) };
-    if (command.routeImage) return { call: () => scene.setRouteImage(command.routeImage) };
-    if (command.move?.repeat) return { call: () => command.move.wait ? scene.runMoveRoute(command.move.target, command.move.steps, command.move) : scene.startMoveRoute(command.move) };
-    if (command.picture) return { call: state => scene.showPicture(withVariablePosition(state, command.picture)) };
-    if (command.erasePicture !== undefined) return { call: () => scene.erasePicture(command.erasePicture) };
-    if (command.movePicture) return { call: state => scene.movePicture(withVariablePosition(state, command.movePicture)) };
-    if (command.tintPicture) return { call: () => scene.tintPicture(command.tintPicture) };
-    if (command.balloon) return { call: () => scene.showBalloon(command.balloon) };
-    if (command.animation) return { call: () => scene.playAnimation(command.animation) };
-    if (command.animationAt) return { call: () => scene.playAnimationAt(command.animationAt) };
-    if (command.commonEvent !== undefined) return { call: () => scene.runCommonEvent(command.commonEvent) };
-    if (command.commonEventVar !== undefined) return { call: () => scene.runCommonEventVariable(command.commonEventVar) };
-    if (command.callEventPage) return { call: () => scene.runEventPage(command.callEventPage) };
-    if (command.scroll) return { call: () => scene.presentScroll(command.scroll) };
-    if (command.scrollMap) return { call: () => scene.scrollMap(command.scrollMap) };
-    if (command.relocate) return { call: state => scene.relocate(state, command) };
-    if (command.simulatedAttack) return { call: state => scene.simulatedAttack(state, command.simulatedAttack) };
-    if (command.swapEvents) return { call: () => scene.swapEvents(command.swapEvents) };
-    if (command.movementAction) return { call: state => scene.movementAction(state, command.movementAction) };
-    if (command.saveBgm) return { call: () => scene.saveBgm(command.saveBgm === 'both') };
-    if (command.resumeBgm) return { call: () => scene.resumeBgm(command.resumeBgm === 'both') };
-    if (command.me) return { call: () => scene.playMe(command.me) };
-    if (command.menu === 'save') return { call: () => scene.promptSaveGame() };
-    if (command.menu === 'menu') return { call: () => scene.openMenu() };
-    if (command.menu === 'load') return { call: () => scene.promptLoadGame() };
-    if (command.menu) return { call: () => scene.unimplementedScene(command.menu) };
-    if (command.sound) return { call: () => scene.playSound(command.sound) };
-    if (command.stopSound) return { call: () => scene.stopSound() };
-    if (command.playBgm) return { call: () => scene.playBgm(command.playBgm) };
-    if (command.fadeoutBgm) return { call: () => scene.fadeoutBgm(command.fadeoutBgm) };
-    if (command.playBgs) return { call: () => scene.playBgs(command.playBgs) };
-    if (command.fadeoutBgs) return { call: () => scene.fadeoutBgs(command.fadeoutBgs) };
-    if (command.screenFade) return { call: () => scene.screenFade(command.screenFade) };
-    if (command.screenFlash) return { call: () => scene.screenFlash(command.screenFlash) };
-    if (command.screenTint) return { call: () => scene.screenTint(command.screenTint) };
-    if (command.screenShake) return { call: () => scene.screenShake(command.screenShake) };
-    if (command.changeGold !== undefined || command.changeItem !== undefined || command.changeWeapon !== undefined || command.changeArmor !== undefined || command.changeParty !== undefined) return { call: state => scene.applyInventory(state, command) };
-    if (command.changeHp !== undefined || command.changeLevel !== undefined || command.changeClass !== undefined || command.changeState !== undefined || command.recoverAll !== undefined || command.changeSkill !== undefined || command.changeEquipment !== undefined || command.changeProfile !== undefined) return { call: state => scene.applyActor(state, command) };
-    if (command.setTransparent !== undefined) return { call: () => scene.setTransparent(command.setTransparent) };
-    if (command.eraseEvent) return { call: () => scene.eraseEvent() };
-    // XP scripts arrive transpiled (`js`); MV/MZ scripts are JavaScript in `script` itself.
-    if (command.script !== undefined && (command.js !== undefined || command.error !== undefined || command.mv === true)) return { call: async state => scene.runScript({ source: command.script, js: command.js, async: command.async === true, error: command.error }, state) };
-    if (command.script !== undefined) return { call: () => scene.unsupportedCommand('script', command.script) };
-    if (command.pluginCommand) return { call: state => scene.pluginCommand(command.pluginCommand, state) };
-    // Convert-time unsupported marker (unmappable 122 operands, ...): warn
-    // loudly and continue with the next command instead of aborting the event.
-    if (command.unsupported) return { call: () => scene.unsupportedCommand('command', command.unsupported) };
-    if (command.turn) return { call: () => typeof command.turn === 'object' ? scene.turnRoute(command.turn) : scene.turnPlayer(command.turn) };
-    return command;
-  });
-  return prepared.map((entry, index) => countExecutions(entry, commands[index]));
-}
-
-// Evidence of use: when a test page sets globalThis.__MWGP_EXEC__ = {}, every command the player runs through one of its own handlers adds 1 under
-// its vocabulary key (tools/exec-evidence.mjs reads it). Commands that pass straight to mwg's EventRunner are not wrapped. Without the object nothing changes.
-function countExecutions(entry, command) {
-  if (!entry || entry === command || typeof entry.call !== 'function' || !command || typeof command !== 'object') return entry;
-  const key = Object.keys(command)[0];
-  if (!key) return entry;
-  return { ...entry, call(...args) { const stats = globalThis.__MWGP_EXEC__; if (stats) stats[key] = (stats[key] || 0) + 1; return entry.call.apply(this, args); } };
 }
 
 function flattenRpgmLayers(map) {

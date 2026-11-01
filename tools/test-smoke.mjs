@@ -229,7 +229,10 @@ for (const dir of convertedDirs) {
 }
 
 // 3: player coverage of the validator's vocabulary
-const playerCore = readFileSync(join(root, 'src', 'player', 'player-core.js'), 'utf8');
+// The player's scene code lives in player-core.js and the modules it installs (event-commands.js, scene-*.js): the source checks below read them all.
+const playerDir = join(root, 'src', 'player');
+const playerCore = ['player-core.js', 'event-commands.js', ...readdirSync(playerDir).filter(name => /^scene-.*\.js$/.test(name))]
+  .map(name => readFileSync(join(playerDir, name), 'utf8')).join('\n');
 const uncovered = [...allowed].filter(key => !NATIVE.has(key) && !playerCore.includes(`command.${key}`));
 if (uncovered.length) fail(`player-core.js has no prepareEventCommands branch for: ${uncovered.join(', ')}`);
 
