@@ -1,6 +1,8 @@
 // Move routes, vehicles, followers and the player's facing.
 // Methods of PlayerScene (installed by player-core.js with installMethods); `this` is the scene.
-import { routeSegments, TILE_FLAG_LADDER } from './geometry.js';
+import { TILE_FLAG_DAMAGE_FLOOR, TILE_FLAG_LADDER, routeSegments } from './geometry.js';
+import { DIRECTION_STEPS } from './event-movement.js';
+import { createMapEngine } from './map-engine.js';
 
 export const movementMethods = {
     tileIdsAt(x, y) { return Array.from({ length: 4 }, (_, index) => this.tileIdAt(x, y, 3 - index)); },
@@ -197,5 +199,108 @@ export const movementMethods = {
       const item = (this.eventSprites || []).find(entry => String(entry.event.id) === eventId);
       this.eventAlpha.set(eventId, alpha);
       if (item) item.sprite.alpha = alpha;
+    },
+
+    // MV, MZ, 2000 and 2003 vehicles follow the tileset's rules (2000/2003 through the terrain table the converter folds into the same bits): a boat sails where the tileset's boat bit is clear, a ship likewise, an
+    // airship flies anywhere and lands only on a fully passable tile with the landing bit clear. Other engines' tile flags carry
+    // no such bits, so their vehicles still ignore passability.
+    usesVehiclePassability() {
+      const { project } = this; return /rpg-maker-(m[vz]|200[03])/.test(String(project.source?.engine || '')); },
+
+    tryVehicleAction() {
+      const { project } = this;
+      if (this.activeVehicle) {
+        if (this.usesVehiclePassability() && !this.vehicleLandOk()) return true;
+        const walkOff = this.usesVehiclePassability() && this.activeVehicle !== 'airship' ? DIRECTION_STEPS[this.facing] : null;
+        if (this.vehicleMusic) { this.vehicleMusic = false; this.resumeBgm(); }   // Game_System.replayWalkingBgm
+        this.activeVehicle = null; this.rpgExtra.activeVehicle = null;
+        if (walkOff) this.stepPlayer(walkOff[0], walkOff[1], this.facing);
+        this.routeThrough.delete("player");
+        this.player.alpha = 1;
+        this.refreshVehicleSprites();
+        return true;
+      }
+      const [x, y] = this.targetCell();
+      const name = this.vehicleAt(x, y);
+      if (!name) return false;
+      this.activeVehicle = name; this.rpgExtra.activeVehicle = name;
+      if (!this.usesVehiclePassability()) this.routeThrough.set("player", true);
+      else { const [dx, dy] = DIRECTION_STEPS[this.facing]; this.stepPlayer(dx, dy, this.facing); }   // boarding moves onto the vehicle's cell
+      const track = project.audio?.system?.vehicles?.[name];   // Game_Vehicle.getOn: save the walking music, play the vehicle's
+      if (track?.name) { this.saveBgm(); this.playBgm(track); this.vehicleMusic = true; }
+      this.player.alpha = 0.45;
+      return true;
+    },
+
+    // The game's own map rules, when a plugin overrides one (map-engine.js); built on first use, null without an engine.
+    gameMapRules() {
+      const { project } = this;
+      if (this.mapRules === undefined) {
+        this.mapRules = project.pluginLibrary?.order?.length && this.rgss ? createMapEngine(this.rgss, this.gameState, { mapHooks: project.pluginLibrary.mapHooks, sources: project.pluginLibrary.sources }) : null;
+      }
+      return this.mapRules;
+    },
+
+    // Game_Party.onPlayerWalk / Game_Actor.executeFloorDamage: each step on a damage floor costs every fighting member
+    // 10 HP (never the last one unless the database's "floor death" option is on) and flashes the screen red.
+    applyFloorDamage(x, y) {
+      const { project } = this;
+      if (this.activeVehicle || !this.tileFlagAt(x, y, TILE_FLAG_DAMAGE_FLOOR, [0, 1, 2, 3])) return;
+      const floorDeath = project.database?.system?.optFloorDeath === true;
+      for (const id of (this.rpgExtra.party || []).slice(0, this.maxBattleMembers())) {
+        const record = this.actorRecord(id);
+        if (!(record.hp > 0)) continue;
+        const damage = Math.min(10, floorDeath ? record.hp : Math.max(record.hp - 1, 0));
+        record.hp -= damage;
+        record.dead = record.hp <= 0;
+      }
+      this.screenFlash({ color: 0xff0000, peak: 128 / 255, duration: 8 / 60, wait: false });
+    },
+
+    // 2000/2003 Key Input Processing (CommandKeyInputProc / KeyInputState.CheckInput): the value of the key asked for goes to the
+    // variable - arrows 1-4 (down, left, right, up), decision 5, cancel 6, shift 7, digits 10-19, operators 20-24. Without
+    // waiting it reads the keys held now; waiting it clears the variable, resets the triggers and waits for a fresh press, and
+    // a timed command stores the wait in tenths of a second.
+    async keyInput(state, spec) {
+      const mwg = globalThis.mwg;
+      const input = mwg.Input, keys = spec.keys || {};
+      const check = action => (spec.wait ? input.justPressed(action) : input.isDown(action));
+      const poll = () => {
+        if (keys.operators) for (let i = 4; i >= 0; i--) if (check(`rm2kOperator${i}`)) return 20 + i;
+        if (keys.numbers) for (let i = 9; i >= 0; i--) if (check(`rm2kDigit${i}`)) return 10 + i;
+        if (keys.shift && check('dash')) return 7;
+        if (keys.cancel && check('rm2kCancel')) return 6;
+        if (keys.decision && check('confirm')) return 5;
+        for (const [name, value, action] of [['up', 4, 'up'], ['right', 3, 'right'], ['left', 2, 'left'], ['down', 1, 'down']]) if (keys[name] && check(action)) return value;
+        return 0;
+      };
+      if (!spec.wait) { state.game.setVariable(spec.variable, poll()); return; }
+      state.game.setVariable(spec.variable, 0);
+      await new Promise(resolve => requestAnimationFrame(resolve));   // RPG_RT always waits one frame: held keys do not count
+      let frames = 0;
+      while (!this.disposed) {
+        const key = poll();
+        if (key) {
+          state.game.setVariable(spec.variable, key);
+          if (spec.timeVariable !== undefined) state.game.setVariable(spec.timeVariable, Math.floor(frames * 10 / 60));
+          return;
+        }
+        frames++;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+    },
+
+    // Map events are plain records; a route moves them through a GridMover over a bare sprite that finishes each step within
+    // the frame (events have always jumped tile to tile), and the record follows the mover in updateRoutes.
+    eventMover(event) {
+      const mwg = globalThis.mwg;
+      let mover = this.eventMovers.get(event.id);
+      if (!mover) {
+        mover = new mwg.Rpg.GridMover({ x: 0, y: 0 }, event.x, event.y, { tileWidth: 1, tileHeight: 1, speed: 1e6 });
+        this.eventMovers.set(event.id, mover);
+      }
+      mover.x = event.x; mover.y = event.y;
+      mover.facing = event.facing || 'down';
+      return mover;
     },
 };

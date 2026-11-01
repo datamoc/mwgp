@@ -212,4 +212,81 @@ export const eventMethods = {
       // a converted manifest cannot carry: warn loudly instead of pretending.
       console.warn(`MWGP ${kind} is not playable without RPG Maker and was skipped`, detail);
     },
+
+    // MV's convertEscapeCharacters, evaluated at display time so \V[n] sees live
+    // variables: \V variable, \N actor name, \P party member name, \G currency
+    // unit, \\ literal backslash. \C[n] colors, \I[n] icons, \. \| \^ \! waits,
+    // \< \> instant toggles, \{ \} font size, and \$ gold window have no
+    // MessageBox equivalent: they strip to their payload (colors/icons) or
+    // nothing (timing/layout). The game's own escape chain, when its plugins loaded one, runs
+    // first; unknown \PLUGIN[...] codes with no game chain stay literal — MV-faithful and loud,
+    // same rule as the converter's missing text keys.
+    resolveEscapeCodes(text) {
+      const { project } = this;
+      if (text == null) return text;
+      let resolvedText = String(text);
+      // Message-text filters the game's own library declares (`self.inline`
+      // hooks, found by the converter) expand game-specific tokens before the
+      // MV escape codes below.
+      for (const filter of project.rubyLibrary?.textFilters || []) {
+        if (!project.rubyLibrary.units?.[filter] || this.disabledTextFilters?.has(filter)) continue;
+        const literal = JSON.stringify(resolvedText);
+        const inlined = this.rgss.evaluateValue({ source: `${filter}.inline`, js: `return ${filter}.inline(${literal});` }, { game: this.gameState }, this.currentEvent);
+        if (typeof inlined === 'string') resolvedText = inlined;
+        else (this.disabledTextFilters ||= new Set()).add(filter);
+      }
+      // The game's own display conversion (a plugin-replaced TextManager chain): codes the converter
+      // could only leave literal because the game computes them from live state resolve here, first,
+      // through the game's plugin code; the player's own codes then handle whatever it left.
+      // MV's own conversion works internally on the ESC character and returns it for the codes the
+      // window draw loop strips - put them back as backslashes so the stripper below still sees them.
+      const throughGame = this.rgss?.convertDisplayText?.(resolvedText, { game: this.gameState }, this.currentEvent);
+      if (throughGame != null) resolvedText = throughGame.replace(/\x1b/g, '\\');
+      if (!resolvedText.includes('\\')) return resolvedText;
+      const escaped = resolvedText.replace(/\\\\/g, '\0');
+      const actorName = id => this.rpgExtra.actors?.[String(id)]?.name ?? project.database?.actors?.[Number(id)]?.name ?? '';
+      const resolved = escaped
+        .replace(/\\V\[(\d+)\]/gi, (_, id) => String(this.gameState?.variable?.(String(Number(id))) ?? 0))
+        .replace(/\\T\[(\d+)\]/gi, (_, id) => String(this.rpgExtra.strings?.[Number(id)] ?? ''))
+        .replace(/\\N\[(\d+)\]/gi, (_, id) => actorName(id))
+        .replace(/\\PN/gi, () => this.rpgExtra.playerName || actorName((this.rpgExtra.party || [])[0]))
+        .replace(/\\P\[(\d+)\]/gi, (_, n) => actorName((this.rpgExtra.party || [])[Number(n) - 1]))
+        .replace(/\\G/gi, project.database?.system?.currencyUnit || '')
+        .replace(/\\C\[\d+\]/gi, '')
+        .replace(/\\I\[\d+\]/gi, '')
+        .replace(/\\[.\|^\!<>]/g, '')
+        .replace(/\\[{}]/g, '')
+        .replace(/\\\$/g, '')
+        // RPG Maker consumes an unknown `\X` escape (a plugin code from
+        // another project, like Karryn's `\#`) instead of printing it. This
+        // runs while `\\` literals are still NUL-protected, so only real
+        // unknown codes are dropped.
+        .replace(/\\./g, '');
+      return resolved.replace(/\0/g, '\\');
+    },
+
+    runBranch(commands) {
+      const mwg = globalThis.mwg;
+      if (!commands?.length) return Promise.resolve();
+      return new mwg.Rpg.EventRunner({ game: this.gameState, move: (target, steps) => this.runMoveRoute(target, steps), present: request => this.presentDialogue(request) }).run(commands);
+    },
+
+    async runCommonEvent(id) {
+      const { project } = this;
+      const commands = project.commonEvents?.[String(id)];
+      if (!Array.isArray(commands)) {
+        this.unsupportedCommand('commonEvent', { id });
+        return;
+      }
+      if (this.commonEventDepth >= 32) {
+        console.warn(`MWGP common event ${id} recursion exceeded 32 calls; stopping this branch`);
+        return;
+      }
+      this.commonEventDepth++;
+      try {
+        await this.runBranch(prepareEventCommands(commands, this));
+      } finally {
+        this.commonEventDepth--;
+      }
+    },
 };

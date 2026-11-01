@@ -190,4 +190,76 @@ export const pictureMethods = {
       const sprite = this.picture(id);
       if (sprite) sprite.pictureRotateSpeed = Number(speed) / 2 * 60 * Math.PI / 180;
     },
+
+    // Maniac Edit Picture: writes width x height pixels, one 0xAARRGGBB value per variable starting at `firstVariable`, into the
+    // picture's own canvas (an image picture is first copied onto one, so the shared texture stays untouched). Flags: opaque replaces
+    // the area with fully opaque pixels, over draws without clearing, neither clears the area then draws over.
+    editPicture(state, spec) {
+      const mwg = globalThis.mwg;
+      const sprite = this.picture(spec.id);
+      if (!sprite) return;
+      if (!sprite.mwgpCanvas) {
+        const resource = sprite.texture?.source?.resource;
+        const width = Math.round(sprite.texture?.width || resource?.width || 0), height = Math.round(sprite.texture?.height || resource?.height || 0);
+        if (!(width > 0 && height > 0)) return;
+        const canvas = document.createElement('canvas');
+        canvas.width = width; canvas.height = height;
+        if (resource) canvas.getContext('2d').drawImage(resource, 0, 0);
+        sprite.mwgpCanvas = canvas;
+        sprite.setTexture(mwg.Texture2D.from(canvas));
+      }
+      const canvas = sprite.mwgpCanvas, context = canvas.getContext('2d');
+      const patch = context.createImageData(spec.width, spec.height);
+      for (let i = 0; i < spec.width * spec.height; i++) {
+        const value = Math.trunc(Number(state.game.variable(String(spec.firstVariable + i)))) | 0;
+        patch.data.set([(value >> 16) & 255, (value >> 8) & 255, value & 255, spec.opaque ? 255 : (value >>> 24) & 255], i * 4);
+      }
+      if (spec.opaque) context.putImageData(patch, spec.x, spec.y);
+      else {
+        const layer = document.createElement('canvas');
+        layer.width = spec.width; layer.height = spec.height;
+        layer.getContext('2d').putImageData(patch, 0, 0);
+        if (!spec.over) context.clearRect(spec.x, spec.y, spec.width, spec.height);
+        context.drawImage(layer, spec.x, spec.y);
+      }
+      sprite.texture.source?.update?.();
+    },
+
+    // Maniac Show String Picture: the text drawn onto a canvas and shown as picture `id` (so Move, Tint, Erase and Change Picture Id
+    // act on it). The window skin, gradient text, letter and line spacing, effects and blend modes are not drawn; a dark translucent
+    // frame stands for the window frame.
+    showStringPicture(state, spec) {
+      const mwg = globalThis.mwg;
+      const strings = this.rpgExtra.strings || {};
+      const text = spec.text.literal !== undefined ? spec.text.literal
+        : spec.text.ref !== undefined ? String(strings[Number(spec.text.ref)] ?? '')
+          : String(strings[Math.trunc(Number(state.game.variable(spec.text.refVar)))] ?? '');
+      const lines = text.split('\n');
+      const size = spec.fontSize > 0 ? spec.fontSize : 12, lineHeight = Math.round(size * 1.4), margin = spec.frame ? 6 : 0;
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      ctx.font = `${spec.bold ? 'bold ' : ''}${size}px sans-serif`;
+      const textWidth = Math.ceil(Math.max(1, ...lines.map(line => ctx.measureText(line).width)));
+      canvas.width = Math.max(1, spec.width > 0 ? spec.width : textWidth + margin * 2);
+      canvas.height = Math.max(1, spec.height > 0 ? spec.height : lines.length * lineHeight + margin * 2);
+      const draw = canvas.getContext('2d');
+      if (spec.frame) { draw.fillStyle = 'rgba(16, 16, 40, 0.75)'; draw.fillRect(0, 0, canvas.width, canvas.height); }
+      draw.font = ctx.font; draw.textBaseline = 'top';
+      lines.forEach((line, index) => {
+        const y = margin + index * lineHeight;
+        if (spec.shadow) { draw.fillStyle = 'rgba(0, 0, 0, 0.8)'; draw.fillText(line, margin + 1, y + 1); }
+        draw.fillStyle = '#ffffff'; draw.fillText(line, margin, y);
+      });
+      this.cancelPictureTween(spec.id);
+      const origin = spec.origin === 1 ? 0.5 : 0;
+      const sprite = this.pictures.show(String(spec.id), this.pictureOptions({
+        texture: mwg.Texture2D.from(canvas), x: spec.x, y: spec.y, originX: origin, originY: origin,
+        scaleX: spec.magnify / 100, scaleY: spec.magnify / 100,
+        alpha: Math.max(0, Math.min(1, (100 - spec.transparency) / 100)), rotation: 0,
+        zIndex: Number(spec.id),
+      }));
+      sprite.mwgpCanvas = canvas;
+      sprite.setTone(null);
+      sprite.pictureRotateSpeed = 0;
+    },
 };

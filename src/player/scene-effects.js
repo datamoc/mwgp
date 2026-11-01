@@ -1,6 +1,7 @@
 // Screen effects, weather and fog, the map name band, the timer and camera pans.
 // Methods of PlayerScene (installed by player-core.js with installMethods); `this` is the scene.
 import { formatTimer } from './scene-support.js';
+import { assetUrl } from './asset-url.js';
 
 export const effectMethods = {
     updateCameraPan(dt) {
@@ -219,5 +220,96 @@ export const effectMethods = {
         clearTimeout(this.titleTimer);
         this.titleTimer = setTimeout(() => { document.title = original; }, 1500);
       } catch { /* headless */ }
+    },
+
+    // 2000/2003 Flash Sprite: a coloured, additive copy of the character's sprite that fades out over the duration (colour and
+    // strength run 0-31).
+    flashSprite(spec, state) {
+      const mwg = globalThis.mwg;
+      const resolve = operand => {
+        if (!operand || typeof operand !== 'object') return operand;
+        let id = Number(operand.variable !== undefined ? state?.game?.variable?.(String(operand.variable)) ?? 0
+          : operand.switch !== undefined ? operand.indirect
+            ? state?.game?.variable?.(String(operand.switch)) ?? 0
+            : operand.switch : operand.value ?? 0);
+        if (operand.variable !== undefined && operand.indirect) id = Number(state?.game?.variable?.(String(id)) ?? 0);
+        if (operand.switch !== undefined) return state?.game?.switch?.(String(id)) ? 1 : 0;
+        return id;
+      };
+      let { target, color, power, duration, wait } = spec;
+      target = resolve(target);
+      color = (color || []).map(resolve);
+      power = resolve(power);
+      if (typeof target === 'number') target = target === 10001 ? 'player'
+        : target === 10002 ? 'vehicle:boat' : target === 10003 ? 'vehicle:ship'
+          : target === 10004 ? 'vehicle:airship'
+            : target === 10005 || target === 0 ? String(this.currentEvent?.id ?? 'player') : String(target);
+      const source = target === 'player' ? this.player
+        : String(target).startsWith('vehicle:')
+          ? this.vehicleSprites?.find(entry => entry.name === String(target).slice('vehicle:'.length))?.sprite
+          : (this.eventSprites || []).find(entry => String(entry.event.id) === String(target))?.sprite;
+      if (!source?.texture || !(duration > 0)) return Promise.resolve();
+      const to255 = value => Math.min(255, Math.round(value * 255 / 31));
+      const overlay = new mwg.TintedSprite({ texture: source.texture });
+      overlay.width = source.width; overlay.height = source.height; overlay.x = source.x; overlay.y = source.y;
+      overlay.anchor?.set(source.anchor?.x ?? 0, source.anchor?.y ?? 0);
+      overlay.tint = (to255(color[0]) << 16) | (to255(color[1]) << 8) | to255(color[2]);
+      overlay.blendMode = 'add';
+      overlay.zIndex = (source.zIndex || 0) + 1;
+      const strength = Math.min(1, power / 31);
+      overlay.alpha = strength;
+      this.world.addChild(overlay);
+      this.spriteFlashes ||= [];
+      return new Promise(resolve => {
+        this.spriteFlashes.push({ overlay, source, strength, duration, elapsed: 0, resolve });
+        if (!wait) resolve();
+      });
+    },
+
+    // 261 Play Movie: a full-screen <video> over the canvas, awaited to its end. A missing file or a blocked
+    // playback resolves at once with a warning, so an event never hangs on it. A click skips it.
+    playMovie({ name }) {
+      const { project } = this;
+      const url = project.assets ? `${project.assets.root}/movies/${encodeURIComponent(name)}.webm` : null;
+      if (!url || typeof document === 'undefined') { console.warn(`MWGP movie '${name}' cannot be played here`); return Promise.resolve(); }
+      return new Promise(resolve => {
+        const video = document.createElement('video');
+        Object.assign(video.style, { position: 'fixed', inset: '0', width: '100%', height: '100%', background: '#000', zIndex: 9999, objectFit: 'contain' });
+        video.src = assetUrl(url); video.autoplay = true; video.playsInline = true;
+        let finished = false;
+        const done = () => { if (finished) return; finished = true; video.remove(); resolve(); };
+        video.addEventListener('ended', done);
+        video.addEventListener('click', done);
+        video.addEventListener('error', () => { console.warn(`MWGP movie '${name}' failed to load`); done(); });
+        document.body.appendChild(video);
+        video.play?.().catch(() => { console.warn(`MWGP movie '${name}' was blocked from playing`); done(); });
+      });
+    },
+
+    playAnimationAt(command) {
+      const { project } = this;
+      const mwg = globalThis.mwg;
+      const animation = project.database?.animations?.[command.animation];
+      if (!animation) {
+        console.warn(`MWGP animation ${command.animation} has no data; skipping`);
+        return Promise.resolve();
+      }
+      const frames = animation.frames || [];
+      const container = new mwg.Container2D();
+      container.x = Number(command.x || 0);
+      container.y = Number(command.y || 0);
+      const parent = command.parent || this.overlayLayer;
+      parent.addChild(container);
+      // MV advances animation frames at ~12fps; timings (per-frame SE/flash)
+      // have no player equivalent and are skipped.
+      const duration = Math.max(0.1, frames.length / 12);
+      return new Promise(resolve => {
+        this.overlayAnims.push({
+          kind: 'animation', container, parent, animation, frames, frameCount: frames.length,
+          fps: 12, elapsed: 0, duration,
+          lastFrame: -1, resolve: command.wait ? resolve : null
+        });
+        if (!command.wait) resolve();
+      });
     },
 };

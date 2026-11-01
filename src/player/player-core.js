@@ -2,29 +2,25 @@
 import { AudioManager } from './audio-manager.js';
 import { assetUrl } from './asset-url.js';
 import { autotileDrawOps, autotileSource, buildAutotileSheet } from './autotile.js';
-import { installMethods, formatTimer, SLOT_COUNT } from './scene-support.js';
+import { installMethods, formatTimer } from './scene-support.js';
 import { gaugePalette, readWindowPalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern } from './battle-look.js';
 import { ExitEventSignal, JumpSignal, resolveGameDataOperand, prepareEventCommands } from './event-commands.js';
-import { characterCellIndex, characterDepth, characterGeometry, characterPixelSize, directionBit, passageAllowsStep, routeSegments, toRouteSteps, tileOrigin, TILE_FLAG_LADDER, VEHICLE_BOAT_BIT, VEHICLE_SHIP_BIT, VEHICLE_AIRSHIP_BIT, TILE_FLAG_COUNTER, TILE_FLAG_DAMAGE_FLOOR } from './geometry.js';
+import { characterCellIndex, characterDepth, characterGeometry, characterPixelSize, directionBit, passageAllowsStep, routeSegments, toRouteSteps, tileOrigin, TILE_FLAG_LADDER, VEHICLE_BOAT_BIT, VEHICLE_SHIP_BIT, VEHICLE_AIRSHIP_BIT, TILE_FLAG_COUNTER } from './geometry.js';
 import { movementMethods } from './scene-movement.js';
 import { eventMethods } from './scene-events.js';
 import { systemMethods } from './scene-system.js';
+import { runBattleFallback, startingEquips } from './party-helpers.js';
 import { pictureMethods } from './scene-pictures.js';
+import { partyMethods } from './scene-party.js';
 import { maniacMethods } from './scene-maniac.js';
 import { battleMethods } from './scene-battle.js';
 import { effectMethods } from './scene-effects.js';
 import { childBlocks, collectActorImageNames, collectAnimationSheetNames, collectMeNames, collectMusicNames, collectPictureNames, collectPortraitNames, collectRouteImageNames, collectSoundNames, collectVehicleImageNames } from './asset-names.js';
-import { createBattleEngine } from './battle-engine.js';
 import { chooseDirections, chooseRm2kDirections, DEFAULT_FREQUENCY, DEFAULT_SPEED, DIRECTION_STEPS, moveFrames, moveInterval, rm2kInterval, rm2kMoveFrames, rm2kStopFrames, stopFrames } from './event-movement.js';
-import { canEncounter, encounterProgress, encounterStepCount, followerStep, isDashing, moveSpeedFor, pickTroop } from './map-rules.js';
+import { encounterStepCount, followerStep, isDashing, moveSpeedFor, pickTroop } from './map-rules.js';
 import { WeatherLayer } from './weather.js';
-import { createMapEngine } from './map-engine.js';
-import { ActorBattler, runBattle, createPicker, expForLevel, actorParamBase, partyAbilities } from './battle.js';
 
-import { runMenu } from './menu.js';
-import { runShop } from './shop.js';
 import { chipsetAutotileIds, chipsetCellFor, chipsetFillCellFor, chipsetFrameFor, chipsetTileQuads, ATLAS_BASE as CHIPSET_ATLAS_BASE, CHIPSET_COLS } from './chipset.js';
-import { runNumberInput, runNameInput } from './entry.js';
 import { stagePositions } from './formation.js';
 
 // Event page triggers the scene can never fire (an editor typo or a hand-edited manifest): like every
@@ -223,7 +219,7 @@ async function loadRubyImages(project) {
   await Promise.all(Array.from({ length: 16 }, worker));
 }
 
-export { JumpSignal, resolveGameDataOperand, prepareEventCommands, routeSegments, toRouteSteps, tileOrigin, formatTimer, gaugePalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern, autotileDrawOps, autotileSource, characterCellIndex, characterDepth, characterGeometry, characterPixelSize, passageAllowsStep };
+export { runBattleFallback, startingEquips, JumpSignal, resolveGameDataOperand, prepareEventCommands, routeSegments, toRouteSteps, tileOrigin, formatTimer, gaugePalette, SV_MOTIONS, svActionMotion, svCell, svIdleMotion, svPattern, autotileDrawOps, autotileSource, characterCellIndex, characterDepth, characterGeometry, characterPixelSize, passageAllowsStep };
 
 export async function startMwgPlayer(canvas, project) {
   await loadPluginFiles(project);
@@ -735,10 +731,6 @@ export async function startMwgPlayer(canvas, project) {
       vehicle.mapId = Number(mapEntry.id); vehicle.x = Number(position.x); vehicle.y = Number(position.y);
       this.refreshVehicleSprites();
     }
-    // MV, MZ, 2000 and 2003 vehicles follow the tileset's rules (2000/2003 through the terrain table the converter folds into the same bits): a boat sails where the tileset's boat bit is clear, a ship likewise, an
-    // airship flies anywhere and lands only on a fully passable tile with the landing bit clear. Other engines' tile flags carry
-    // no such bits, so their vehicles still ignore passability.
-    usesVehiclePassability() { return /rpg-maker-(m[vz]|200[03])/.test(String(project.source?.engine || '')); }
     vehicleCanEnter(x, y) {
       if (x < 0 || y < 0 || x >= map.width || y >= map.height) return false;
       if (this.activeVehicle === 'airship') return true;
@@ -754,29 +746,6 @@ export async function startMwgPlayer(canvas, project) {
       const ok = this.canStep(x + dx, y + dy, dx, dy);
       this.activeVehicle = vehicle;
       return ok;
-    }
-    tryVehicleAction() {
-      if (this.activeVehicle) {
-        if (this.usesVehiclePassability() && !this.vehicleLandOk()) return true;
-        const walkOff = this.usesVehiclePassability() && this.activeVehicle !== 'airship' ? DIRECTION_STEPS[this.facing] : null;
-        if (this.vehicleMusic) { this.vehicleMusic = false; this.resumeBgm(); }   // Game_System.replayWalkingBgm
-        this.activeVehicle = null; this.rpgExtra.activeVehicle = null;
-        if (walkOff) this.stepPlayer(walkOff[0], walkOff[1], this.facing);
-        this.routeThrough.delete("player");
-        this.player.alpha = 1;
-        this.refreshVehicleSprites();
-        return true;
-      }
-      const [x, y] = this.targetCell();
-      const name = this.vehicleAt(x, y);
-      if (!name) return false;
-      this.activeVehicle = name; this.rpgExtra.activeVehicle = name;
-      if (!this.usesVehiclePassability()) this.routeThrough.set("player", true);
-      else { const [dx, dy] = DIRECTION_STEPS[this.facing]; this.stepPlayer(dx, dy, this.facing); }   // boarding moves onto the vehicle's cell
-      const track = project.audio?.system?.vehicles?.[name];   // Game_Vehicle.getOn: save the walking music, play the vehicle's
-      if (track?.name) { this.saveBgm(); this.playBgm(track); this.vehicleMusic = true; }
-      this.player.alpha = 0.45;
-      return true;
     }
     refreshVehicleSprites() {
       for (const entry of this.vehicleSprites || []) { for (const copy of entry.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } entry.sprite.removeFromParent?.(); entry.sprite.destroy?.(); }
@@ -1213,26 +1182,6 @@ export async function startMwgPlayer(canvas, project) {
     rearmEncounter() {
       this.encounterCount = encounterStepCount(Number(mapEntry?.data?.encounterStep ?? 30), Math.random);
     }
-    // Game_Player.updateEncounterCount: a completed step counts down while encounters are on.
-    countEncounterStep(x, y) {
-      const disabled = this.rpgExtra.system?.encounterAccess === false;
-      const engine = this.gameMapRules();
-      const state = { x, y, vehicle: this.activeVehicle || 'walk', disabled };
-      // A plugin that overrides the rule runs the game's own method; otherwise, or when that fails, the stock rule.
-      // The party's encounter abilities (no encounters, half encounters), read from the battle members' traits.
-      const abilities = partyAbilities(project.database || {}, this.rpgExtra.actors || {}, (this.rpgExtra.party || []).slice(0, this.maxBattleMembers()));
-      const enabled = engine?.canEncounter(state) ?? canEncounter({ disabled, noEncounters: abilities.has(1), inAirship: this.activeVehicle === 'airship' });
-      if (!enabled) return;
-      const progress = engine?.encounterProgressValue(state) ?? encounterProgress({ bush: this.tileFlagAt(x, y, 0x40, [0, 1, 2, 3]), halfRate: abilities.has(0), inShip: this.activeVehicle === 'ship' });
-      this.encounterCount -= progress;
-    }
-    // The game's own map rules, when a plugin overrides one (map-engine.js); built on first use, null without an engine.
-    gameMapRules() {
-      if (this.mapRules === undefined) {
-        this.mapRules = project.pluginLibrary?.order?.length && this.rgss ? createMapEngine(this.rgss, this.gameState, { mapHooks: project.pluginLibrary.mapHooks, sources: project.pluginLibrary.sources }) : null;
-      }
-      return this.mapRules;
-    }
     // Scene_Map.updateEncounter: once the count is spent and nothing is running, the encounter's troop battles the player.
     maybeStartEncounter() {
       if (this.encounterCount > 0 || this.eventRunning || this.dialogue || this.encounterBusy || !this.hasTroopDatabase()) return;
@@ -1261,20 +1210,6 @@ export async function startMwgPlayer(canvas, project) {
       const [dx, dy] = DIRECTION_STEPS[this.facing] || [0, 0];
       const [behindX, behindY] = wrapCell(x + dx, y + dy);
       return this.runEventAt(behindX, behindY, 'action');
-    }
-    // Game_Party.onPlayerWalk / Game_Actor.executeFloorDamage: each step on a damage floor costs every fighting member
-    // 10 HP (never the last one unless the database's "floor death" option is on) and flashes the screen red.
-    applyFloorDamage(x, y) {
-      if (this.activeVehicle || !this.tileFlagAt(x, y, TILE_FLAG_DAMAGE_FLOOR, [0, 1, 2, 3])) return;
-      const floorDeath = project.database?.system?.optFloorDeath === true;
-      for (const id of (this.rpgExtra.party || []).slice(0, this.maxBattleMembers())) {
-        const record = this.actorRecord(id);
-        if (!(record.hp > 0)) continue;
-        const damage = Math.min(10, floorDeath ? record.hp : Math.max(record.hp - 1, 0));
-        record.hp -= damage;
-        record.dead = record.hp <= 0;
-      }
-      this.screenFlash({ color: 0xff0000, peak: 128 / 255, duration: 8 / 60, wait: false });
     }
     targetCell() {
       const [dx, dy] = DIRECTION_STEPS[this.facing] || [0, 0];
@@ -1360,56 +1295,6 @@ export async function startMwgPlayer(canvas, project) {
       event.facing = facing;
       this.refreshEventSprites();
     }
-    // MV's convertEscapeCharacters, evaluated at display time so \V[n] sees live
-    // variables: \V variable, \N actor name, \P party member name, \G currency
-    // unit, \\ literal backslash. \C[n] colors, \I[n] icons, \. \| \^ \! waits,
-    // \< \> instant toggles, \{ \} font size, and \$ gold window have no
-    // MessageBox equivalent: they strip to their payload (colors/icons) or
-    // nothing (timing/layout). The game's own escape chain, when its plugins loaded one, runs
-    // first; unknown \PLUGIN[...] codes with no game chain stay literal — MV-faithful and loud,
-    // same rule as the converter's missing text keys.
-    resolveEscapeCodes(text) {
-      if (text == null) return text;
-      let resolvedText = String(text);
-      // Message-text filters the game's own library declares (`self.inline`
-      // hooks, found by the converter) expand game-specific tokens before the
-      // MV escape codes below.
-      for (const filter of project.rubyLibrary?.textFilters || []) {
-        if (!project.rubyLibrary.units?.[filter] || this.disabledTextFilters?.has(filter)) continue;
-        const literal = JSON.stringify(resolvedText);
-        const inlined = this.rgss.evaluateValue({ source: `${filter}.inline`, js: `return ${filter}.inline(${literal});` }, { game: this.gameState }, this.currentEvent);
-        if (typeof inlined === 'string') resolvedText = inlined;
-        else (this.disabledTextFilters ||= new Set()).add(filter);
-      }
-      // The game's own display conversion (a plugin-replaced TextManager chain): codes the converter
-      // could only leave literal because the game computes them from live state resolve here, first,
-      // through the game's plugin code; the player's own codes then handle whatever it left.
-      // MV's own conversion works internally on the ESC character and returns it for the codes the
-      // window draw loop strips - put them back as backslashes so the stripper below still sees them.
-      const throughGame = this.rgss?.convertDisplayText?.(resolvedText, { game: this.gameState }, this.currentEvent);
-      if (throughGame != null) resolvedText = throughGame.replace(/\x1b/g, '\\');
-      if (!resolvedText.includes('\\')) return resolvedText;
-      const escaped = resolvedText.replace(/\\\\/g, '\0');
-      const actorName = id => this.rpgExtra.actors?.[String(id)]?.name ?? project.database?.actors?.[Number(id)]?.name ?? '';
-      const resolved = escaped
-        .replace(/\\V\[(\d+)\]/gi, (_, id) => String(this.gameState?.variable?.(String(Number(id))) ?? 0))
-        .replace(/\\T\[(\d+)\]/gi, (_, id) => String(this.rpgExtra.strings?.[Number(id)] ?? ''))
-        .replace(/\\N\[(\d+)\]/gi, (_, id) => actorName(id))
-        .replace(/\\PN/gi, () => this.rpgExtra.playerName || actorName((this.rpgExtra.party || [])[0]))
-        .replace(/\\P\[(\d+)\]/gi, (_, n) => actorName((this.rpgExtra.party || [])[Number(n) - 1]))
-        .replace(/\\G/gi, project.database?.system?.currencyUnit || '')
-        .replace(/\\C\[\d+\]/gi, '')
-        .replace(/\\I\[\d+\]/gi, '')
-        .replace(/\\[.\|^\!<>]/g, '')
-        .replace(/\\[{}]/g, '')
-        .replace(/\\\$/g, '')
-        // RPG Maker consumes an unknown `\X` escape (a plugin code from
-        // another project, like Karryn's `\#`) instead of printing it. This
-        // runs while `\\` literals are still NUL-protected, so only real
-        // unknown codes are dropped.
-        .replace(/\\./g, '');
-      return resolved.replace(/\0/g, '\\');
-    }
     messageBoxHeight(kind = 'normal') {
       // MV's message window shows four lines (4 x 36 + 2 x 18 padding); the skinned frame needs that room.
       const skinned = Boolean(windowSkinUrl && loadedUrls.has(windowSkinUrl));
@@ -1457,29 +1342,6 @@ export async function startMwgPlayer(canvas, project) {
       if (settings.kind === 'panorama') { this.panorama = visual; if (this.stage.addChildAt) this.stage.addChildAt(visual, 0); else this.stage.addChild(visual); }
       else { visual.alpha = Math.max(0, Math.min(1, Number(settings.opacity ?? 0) / 255)); this.fog = visual; this.applyFogTone(); if (this.stage.addChildAt) this.stage.addChildAt(visual, 2); else this.stage.addChild(visual); }
     }
-    // 103 Input Number: the game's own digit entry (entry.js), not a browser prompt.
-    async inputNumber(state, command) {
-      const variable = String(command.inputNumber.variable);
-      const digits = Math.max(1, Math.min(8, Number(command.inputNumber.digits) || 1));
-      const current = Number(state.game.variable(variable) || 0);
-      const value = await runNumberInput({ present: request => this.presentDialogue(request), digits, current, terms: project.database?.system?.terms });
-      if (value === null || value === undefined) return;
-      const clamped = Math.max(0, Math.min(10 ** digits - 1, Math.trunc(Number(value))));
-      if (Number.isFinite(clamped)) state.game.setVariable(variable, clamped);
-    }
-    // 303 Name Input Processing: names the target actor (menus, battles and \N follow the record name).
-    async inputName(state, command) {
-      const { target = "player", actorId: rawActorId, maxLength: rawMaxLength } = command.inputName || {};
-      const maxLength = Math.max(1, Math.min(32, Number(rawMaxLength) || 12));
-      const actorId = Number(rawActorId || 0);
-      const record = actorId > 0 ? this.actorRecord(actorId) : null;
-      const current = String(record?.name || (actorId > 0 ? project.database?.actors?.[actorId]?.name : '') || this.rpgExtra.playerName || '');
-      const entered = await runNameInput({ present: request => this.presentDialogue(request), maxLength, current, terms: project.database?.system?.terms });
-      const value = entered === null || entered === undefined ? current : String(entered).trim().slice(0, maxLength);
-      if (record && value) record.name = value;
-      if ((!actorId || (this.rpgExtra.party || [])[0] === actorId) && value) this.rpgExtra.playerName = value;
-      this.rpgExtra.playerName = value || current || 'Player';
-    }
     presentDialogue(request) {
       const rawText = String(request.text ?? '');
       if (/\\E/i.test(rawText) && (Number(this.rpgExtra.system?.maniacMessageHook?.flags) & 1)) {
@@ -1494,27 +1356,6 @@ export async function startMwgPlayer(canvas, project) {
         const box = createDialogueBox(mwg, { width: Math.max(320, game.width - 48), height: this.messageBoxHeight(face ? 'portrait' : 'normal'), pages: [{ text: this.resolveEscapeCodes(request.text), speaker: request.speaker, portrait: face ? face.get(request.portrait.index) : undefined }], choices: (request.choices || []).map(choice => ({ ...choice, text: this.resolveEscapeCodes(choice.text) })), dims: !isXp && this.messageOptions.frame === 1, anchor: this.messageAnchor(), onCharacter: () => { blitQueue = blitQueue.then(() => this.runManiacMessageHook(8)).catch(error => console.warn('MWGP Maniac message blit hook failed', error)); }, onDone: chosen => { this.windows.pop(); this.dialogue = null; this.confirmLock = true; this.confirmLockUntil = performance.now() + 180; Promise.all([this.runManiacMessageHook(4), blitQueue]).catch(error => console.warn('MWGP Maniac message closing hook failed', error)).finally(() => resolve(chosen)); } });
         this.windows.push(box);
       }));
-    }
-    runBranch(commands) {
-      if (!commands?.length) return Promise.resolve();
-      return new mwg.Rpg.EventRunner({ game: this.gameState, move: (target, steps) => this.runMoveRoute(target, steps), present: request => this.presentDialogue(request) }).run(commands);
-    }
-    async runCommonEvent(id) {
-      const commands = project.commonEvents?.[String(id)];
-      if (!Array.isArray(commands)) {
-        this.unsupportedCommand('commonEvent', { id });
-        return;
-      }
-      if (this.commonEventDepth >= 32) {
-        console.warn(`MWGP common event ${id} recursion exceeded 32 calls; stopping this branch`);
-        return;
-      }
-      this.commonEventDepth++;
-      try {
-        await this.runBranch(prepareEventCommands(commands, this));
-      } finally {
-        this.commonEventDepth--;
-      }
     }
     async runEventPage(spec) {
       const eventId = spec?.eventIdVar !== undefined
@@ -1532,92 +1373,6 @@ export async function startMwgPlayer(canvas, project) {
       this.eventPageDepth++;
       try { await this.runNestedPage(page, this.currentEvent); }
       finally { this.eventPageDepth--; }
-    }
-    // 302 Shop Processing: Buy / Sell / Leave with quantities (shop.js).
-    async openShop(spec) {
-      const goods = (spec?.goods || []).filter(entry => Number(entry?.id) > 0);
-      if (!goods.length) return;
-      const state = { gold: Number(this.rpgExtra.gold || 0) };
-      const traded = await runShop({ database: project.database || {}, state, items: this.rpgExtra.items ||= {}, weapons: this.rpgExtra.weapons ||= {}, armors: this.rpgExtra.armors ||= {}, goods, present: request => this.presentDialogue(request) });
-      this.rpgExtra.gold = state.gold;
-      // RM2000/2003 shops carry arms that run depending on whether anything was bought or sold.
-      await this.runBranch(traded ? spec.transaction : spec.noTransaction);
-    }
-    // RM2000/2003 Inn: offers a night for the price; staying pays, restores the whole party and runs the Stay arm.
-    async openInn(spec) {
-      const price = Number(spec?.price || 0);
-      const currency = project.database?.system?.currencyUnit || 'G';
-      let stay = false;
-      if (Number(this.rpgExtra.gold || 0) >= price) {
-        const chosen = await this.presentDialogue({ text: `Stay for ${price}${currency}?`, choices: [{ text: 'Stay', value: 0 }, { text: 'Cancel', value: 1 }] });
-        stay = Number(chosen) === 0;
-      }
-      if (stay) {
-        this.rpgExtra.gold = Number(this.rpgExtra.gold || 0) - price;
-        for (const id of this.rpgExtra.party || []) {
-          const record = this.actorRecord(id);
-          record.states = []; record.hp = record.maxHp; record.mp = record.maxMp; record.dead = false;
-        }
-      }
-      await this.runBranch(stay ? spec.stay : spec.noStay);
-    }
-    async gameOver() {
-      const present = request => this.presentDialogue(request);
-      for (;;) {
-        const continues = this.savedSlots().size > 0;
-        const choice = await present({ text: 'Game Over', choices: [...(continues ? [{ text: project.database?.system?.terms?.commands?.[19] || 'Continue', value: 'continue' }] : []), { text: 'Restart', value: 'restart' }, { text: project.database?.system?.terms?.commands?.[21] || 'To Title', value: 'title' }] });
-        if (choice === 'continue') { const slot = await this.pickSlot(present, { forSave: false }); if (slot) { this.loadGame(slot); return; } continue; }
-        if (choice === 'title') { try { this.saves.delete('runtime-transition'); } catch { /* headless */ } const url = new URL(globalThis.location.href); url.search = ''; url.searchParams.set('id', new URLSearchParams(globalThis.location.search).get('id') || ''); globalThis.location.href = url.toString(); return; }
-        try { this.saves.delete('runtime-transition'); } catch { /* headless */ }
-        const url = new URL(globalThis.location.href);
-        url.searchParams.set('map', String(Number(project.initialMapId)));
-        url.searchParams.set('x', String(Number(project.player?.x || 0)));
-        url.searchParams.set('y', String(Number(project.player?.y || 0)));
-        url.searchParams.set('newGame', '1');
-        globalThis.location.href = url.toString();
-        return;
-      }
-    }
-    async runBattleTroopEvents(troopId, phase = 'start', activity = {}) {
-      const pages = this.projectTroopEvents?.[String(troopId)] || project.database?.troopEvents?.[String(troopId)] || [];
-      for (const [pageIndex, page] of pages.entries()) {
-        const span = Number(page.span || 0);
-        const lcf = page.engine === 'lcf';
-        if (!lcf && span === 0 && phase !== 'start') continue;
-        if (!lcf && span === 1 && phase !== 'turn') continue;
-        if (!lcf && span === 2 && phase !== 'turn') continue;
-        const key = String(troopId) + ':' + String(pageIndex);
-        if ((lcf || span === 0 || span === 2) && this.battleTriggeredPages?.has(key)) continue;
-        if (!this.troopPageActive({ ...page.conditions, ...(lcf ? { engine: 'lcf' } : {}) }, phase, { ...activity, troopId, pageId: pageIndex })) continue;
-        try { await this.runNestedPage(page, lcf ? null : this.currentEvent);
-          if (lcf || span === 0 || span === 2) this.battleTriggeredPages.add(key);
-        } catch (error) { console.warn('MWGP troop event failed; continuing battle', error); }
-      }
-    }
-    enemyTransform(spec) {
-      const target = project.database?.enemies?.[Number(spec.enemyId)];
-      for (const enemy of this.battleEnemyTargets(spec, 'enemyTransform')) { if (target) { enemy.source = target; enemy.hp = enemy.mhp; enemy.mp = enemy.mmp; } }
-    }
-    // Full troop battle (src/player/battle.js) when the project has the MV/MZ database; the dialogue
-    // duel below stays for manifests without one (XP conversions carry no database yet).
-    // The troop battle needs a complete database; a partial one keeps the dialogue duel.
-    hasTroopDatabase() {
-      const database = project.database || {};
-      return Boolean(database.troops && database.enemies && database.actors && database.classes && database.skills);
-    }
-    async startBattle(spec) {
-      this.hideMapName();
-      this.rearmEncounter();
-      const outcome = this.hasTroopDatabase() ? await this.startTroopBattle(spec, project.database || {}) : await this.startDuelBattle(spec, project.database || {});
-      if (outcome?.outcome !== 'lose') this.autosave();   // Scene_Battle.terminate: back to the map after a win or an escape
-      return outcome;
-    }
-    // MZ's autosave (Scene_Base.executeAutosave): file 0, after a map transfer and after a battle, while the database option
-    // is on and saving is allowed.
-    autosave() {
-      if (!/rpg-maker-mz/.test(String(project.source?.engine || '')) || project.database?.system?.optAutosave !== true) return;
-      if (this.rpgExtra.system?.saveAccess === false || this.dialogue || this.eventRunning || !this.mover || this.mover.isMoving) return;
-      this.saveGame(0);
     }
     // The battle stage: the map's battle background and each enemy's battler at its troop position, drawn over the
     // map while the dialogue-driven battle runs (no animations). Missing images degrade to nothing, never an error.
@@ -1685,111 +1440,6 @@ export async function startMwgPlayer(canvas, project) {
       this.battleStage = stage;
       this.stage.addChild(stage);
       this.refreshBattleStage();
-    }
-    async startTroopBattle(spec, database) {
-      const troopId = spec.troopVariable ? Number(this.gameState.variable(String(spec.troopVariable)) || 0) : Number(spec.troopId || 0);
-      if (!database.troops?.[troopId]) { this.unsupportedCommand('battle', spec); return 'lose'; }
-      if (!this.rpgExtra.party?.length) { const fallbackActor = findPlayerActor(project); if (fallbackActor) this.rpgExtra.party = [fallbackActor]; }
-      const party = [...(this.rpgExtra.party || [])].slice(0, this.maxBattleMembers());   // Game_Party.battleMembers
-      const records = Object.fromEntries(party.map(id => [id, this.actorRecord(id)]));
-      this.battleTurn = 0;
-      this.battleTriggeredPages = new Set();
-      this.activeBattleOptions = null;
-      // BattleManager.playBattleBgm: the battle BGM (System.json, or Change Battle BGM) replaces the map music, which
-      // resumes afterwards. Victory and defeat jingles follow Change Victory/Defeat ME.
-      const audioSystem = project.audio?.system || {};
-      const battleBgm = this.rpgExtra.system?.battleBgm !== undefined ? this.rpgExtra.system.battleBgm : audioSystem.battleBgm;
-      if (this.audio) { this.saveBgm(true); if (battleBgm) this.playBgm(battleBgm); }
-      const stores = { 1: 'items', 2: 'weapons', 3: 'armors' };
-      // Engine Game_System#battleStart counts the battle; win/escape follow with
-      // the outcome (Game_System#battleWin / #onEscape), read back by the
-      // "Other" game-data operands.
-      this.rpgExtra.battleCount = (this.rpgExtra.battleCount || 0) + 1;
-      // A project that ships its plugin library lets the game's own engine decide what its skills cost and do (battle-engine.js).
-      const engine = project.pluginLibrary?.order?.length && this.rgss ? createBattleEngine(this.rgss, this.gameState) : null;
-      let result;
-      try {
-        result = await runBattle({
-          database, troopId, party, records, items: this.rpgExtra.items, canEscape: spec.canEscape === true && this.rpgExtra.system?.battleEscape !== false, canLose: spec.canLose === true, encounter: spec.encounter === true, commandRemember: this.playerOptions().commandRemember === true, atbMode: this.project.source?.engine === 'rpg-maker-2003' && this.rpgExtra.system?.atbMode === true,
-          present: request => { this.refreshBattleStage(); return this.presentDialogue(request); },
-          variable: key => (String(key).startsWith('switch:') ? this.gameState.switch(String(key).slice(7)) : this.gameState.variable(String(key))),
-          hooks: {
-            listOrder: (className, entries) => this.rgss?.listHook?.(className, entries),
-            getActorBattleCommands: actor => actor.record.battleCommands ?? actor.source.battleCommands,
-            onSetup: ({ actors, enemies }) => { engine?.begin({ troopId }); this.battleEnemies = enemies; this.battleActors = actors; this.battleHero = actors[0]; return this.buildBattleStage(enemies, actors).catch(error => console.warn('MWGP battle stage unavailable', error)); },
-            onControls: controls => { this.battleControls = controls; },
-            getBattleOptions: () => this.activeBattleOptions,
-            onBeforeAction: ({ action, turn }) => {
-              for (const [index, page] of (this.projectTroopEvents?.[String(troopId)] || project.database?.troopEvents?.[String(troopId)] || []).entries()) {
-                if (page.engine === 'lcf') this.battleTriggeredPages.delete(`${troopId}:${index}`);
-              }
-              return this.runBattleTroopEvents(troopId, 'beforeAction', { actorId: action?.subject?.actorId, enemyIndex: action?.subject?.isActor ? undefined : action?.subject?.index, sourceKind: action?.subject?.isActor ? 'actor' : 'enemy', commandId: action?.commandId, turn, battlerTurn: action?.subject?.battleTurn });
-            },
-            skillCost: engine ? use => engine.skillCost(use) : undefined,
-            applyAction: engine ? use => engine.applyAction(use) : undefined,
-            counterRates: engine ? use => engine.counterRates(use) : undefined,
-            onUse: use => this.battleUse(use),
-            commonEvent: eventId => this.runCommonEvent(eventId),
-            maniacHook: (type, values) => this.runManiacHook(type, values),
-            onVictory: () => { for (const entry of this.battleActorSprites || []) if (entry.actor.alive) { entry.hold = 'victory'; this.svMotion(entry.actor, 'victory'); entry.motion.oneShot = false; } },
-            onEffect: effect => { this.battleEffect(effect); this.refreshBattleStage(); },
-            onStart: () => this.runBattleTroopEvents(troopId, 'start'),
-            onTurn: () => { this.battleTurn++; return this.runBattleTroopEvents(troopId, 'turn'); },
-            onAction: ({ action, turn }) => this.runBattleTroopEvents(troopId, 'afterAction', { actorId: action?.subject?.actorId, enemyIndex: action?.subject?.isActor ? undefined : action?.subject?.index, sourceKind: action?.subject?.isActor ? 'actor' : 'enemy', turn, battlerTurn: action?.subject?.battleTurn }),
-            gainGold: amount => { this.rpgExtra.gold = Math.max(0, (this.rpgExtra.gold || 0) + amount); },
-            gainItem: (kind, id, count) => { const store = this.rpgExtra[stores[kind]] ||= {}; store[String(id)] = (store[String(id)] || 0) + count; }
-          }
-        });
-      } finally { engine?.end(); this.battleEnemies = null; this.battleActors = null; this.battleHero = null; this.battleControls = null; this.activeBattleOptions = null; this.destroyBattleStage(); }
-      if (result.outcome === 'win') this.rpgExtra.winCount = (this.rpgExtra.winCount || 0) + 1;
-      else if (result.outcome === 'escape') this.rpgExtra.escapeCount = (this.rpgExtra.escapeCount || 0) + 1;
-      else if (result.outcome === 'lose') this.rpgExtra.defeatCount = (this.rpgExtra.defeatCount || 0) + 1;
-      if (this.audio) {
-        const me = result.outcome === 'win' ? (this.rpgExtra.system?.victoryMe !== undefined ? this.rpgExtra.system.victoryMe : audioSystem.victoryMe)
-          : result.outcome === 'lose' ? (this.rpgExtra.system?.defeatMe !== undefined ? this.rpgExtra.system.defeatMe : audioSystem.defeatMe) : null;
-        if (me) this.playMe(me);
-        this.resumeBgm(true);
-      }
-      // MV: losing without "can lose" ends the game; with it, the event's defeat branch runs.
-      if (result.outcome === 'lose' && spec.canLose !== true) await this.gameOver();
-      return result.outcome;
-    }
-    async startDuelBattle(spec, database) {
-      const troopId = spec.troopVariable
-        ? Number(this.gameState.variable(String(spec.troopVariable)) || 0)
-        : Number(spec.troopId || 0);
-      const troop = database.troops?.[troopId];
-      const enemies = (troop?.members || [])
-        .map((member, index) => {
-          const enemy = database.enemies?.[Number(member.enemyId)];
-          return enemy ? { ...makeBattleEnemy(enemy), appeared: member.hidden !== true, index } : null;
-        })
-        .filter(Boolean);
-      if (!enemies.some(enemy => enemy.appeared)) {
-        await this.presentDialogue({ text: `Combat ${troopId} impossible : le groupe d'ennemis est introuvable.` });
-        this.unsupportedCommand('battle', spec);
-        return 'lose';
-      }
-      const actorId = Number(this.rpgExtra.party?.[0]) || findPlayerActor(project);
-      const actor = database.actors?.[actorId];
-      const klass = database.classes?.[Number(actor?.classId)];
-      const level = Math.max(1, Number(actor?.initialLevel || 1));
-      // The same rule as the battle runner (actorParamBase): XP tables, MV class curves, editor scalars/bparams.
-      const params = [0, 1, 2, 3].map(id => actorParamBase(actor, klass, id, level));
-      const hero = {
-        name: actor?.name || 'Hero',
-        hp: Number(params[0] || 100),
-        maxHp: Number(params[0] || 100),
-        atk: Number(params[2] || 20),
-        def: Number(params[3] || 10)
-      };
-      this.battleEnemies = enemies;
-      this.battleHero = hero;
-      this.battleTurn = 0;
-      this.battleTriggeredPages = new Set();
-      await this.runBattleTroopEvents(troopId, 'start');
-      try { return await runBattleFallback({ hero, enemies, canEscape: spec.canEscape === true, onTurn: () => { this.battleTurn++; return this.runBattleTroopEvents(troopId, 'turn'); } }, request => this.presentDialogue(request)); }
-      finally { this.battleEnemies = null; this.battleHero = null; }
     }
     async modifyVariable(state, command) {
       const spec = command.modifyVariable || {};
@@ -2185,60 +1835,6 @@ export async function startMwgPlayer(canvas, project) {
       const unit = tileSize * (world?.scale?.x || 1);
       return Math.round(sub === 4 ? ((world?.x || 0) / unit + event.x + 0.5) * 16 : ((world?.y || 0) / unit + event.y + 1) * 16);
     }
-    // 2000/2003 Control Variables > Hero (kind 5): level, exp, current/max HP/MP,
-    // parameters and equipment ids — like the engine's ControlVariables::Actor.
-    actorStat(id, sub) {
-      const actor = project.database?.actors?.[Number(id)];
-      if (!actor) { console.warn(`MWGP actor operand names unknown actor ${id}; reading 0`); return 0; }
-      const record = this.actorRecord(id);
-      const klass = project.database?.classes?.[Number(actor?.classId)];
-      const level = Math.max(1, Number(record.level || 1));
-      switch (Number(sub)) {
-        case 0: return level;
-        case 1: return Number(record.exp ?? expForLevel(klass, level));
-        case 2: return Number(record.hp ?? 0);
-        case 3: return Number(record.mp ?? 0);
-        case 4: return Number(record.maxHp ?? 0);
-        case 5: return Number(record.maxMp ?? 0);
-        case 6: case 7: case 8: case 9: return Number(actorParamBase(actor, klass, { 6: 2, 7: 3, 8: 4, 9: 6 }[Number(sub)], level) || 0);
-        case 10: case 11: case 12: case 13: case 14: return Number(record.equips?.[String(Number(sub) - 9)]?.id || 0);
-        case 15: return Number(id);
-        case 16: return Number(this.battleActors?.find(battler => Number(battler.actorId) === Number(id))?.atbGauge || 0);
-        case 17: return level >= Number(actor.maxLevel || 99) ? -1 : Number(expForLevel(klass, level));
-        default: console.warn(`MWGP actor operand sub ${sub} has no player equivalent; reading 0`); return 0;
-      }
-    }
-    // 2000/2003 Key Input Processing (CommandKeyInputProc / KeyInputState.CheckInput): the value of the key asked for goes to the
-    // variable - arrows 1-4 (down, left, right, up), decision 5, cancel 6, shift 7, digits 10-19, operators 20-24. Without
-    // waiting it reads the keys held now; waiting it clears the variable, resets the triggers and waits for a fresh press, and
-    // a timed command stores the wait in tenths of a second.
-    async keyInput(state, spec) {
-      const input = mwg.Input, keys = spec.keys || {};
-      const check = action => (spec.wait ? input.justPressed(action) : input.isDown(action));
-      const poll = () => {
-        if (keys.operators) for (let i = 4; i >= 0; i--) if (check(`rm2kOperator${i}`)) return 20 + i;
-        if (keys.numbers) for (let i = 9; i >= 0; i--) if (check(`rm2kDigit${i}`)) return 10 + i;
-        if (keys.shift && check('dash')) return 7;
-        if (keys.cancel && check('rm2kCancel')) return 6;
-        if (keys.decision && check('confirm')) return 5;
-        for (const [name, value, action] of [['up', 4, 'up'], ['right', 3, 'right'], ['left', 2, 'left'], ['down', 1, 'down']]) if (keys[name] && check(action)) return value;
-        return 0;
-      };
-      if (!spec.wait) { state.game.setVariable(spec.variable, poll()); return; }
-      state.game.setVariable(spec.variable, 0);
-      await new Promise(resolve => requestAnimationFrame(resolve));   // RPG_RT always waits one frame: held keys do not count
-      let frames = 0;
-      while (!this.disposed) {
-        const key = poll();
-        if (key) {
-          state.game.setVariable(spec.variable, key);
-          if (spec.timeVariable !== undefined) state.game.setVariable(spec.timeVariable, Math.floor(frames * 10 / 60));
-          return;
-        }
-        frames++;
-        await new Promise(resolve => requestAnimationFrame(resolve));
-      }
-    }
     refreshPartyVisuals({ refreshLeader = true } = {}) {
       if (refreshLeader) {
         const leaderId = Number(this.rpgExtra.party?.[0] || 0);
@@ -2316,18 +1912,6 @@ export async function startMwgPlayer(canvas, project) {
         canMove: (dx, dy) => this.routeThrough.get(key) === true || this.canStep(mover.x + dx, mover.y + dy, dx, dy)
       });
       return new Promise(resolve => this.activeRoutes.add({ runner, mover, isPlayer, event, key, resolve }));
-    }
-    // Map events are plain records; a route moves them through a GridMover over a bare sprite that finishes each step within
-    // the frame (events have always jumped tile to tile), and the record follows the mover in updateRoutes.
-    eventMover(event) {
-      let mover = this.eventMovers.get(event.id);
-      if (!mover) {
-        mover = new mwg.Rpg.GridMover({ x: 0, y: 0 }, event.x, event.y, { tileWidth: 1, tileHeight: 1, speed: 1e6 });
-        this.eventMovers.set(event.id, mover);
-      }
-      mover.x = event.x; mover.y = event.y;
-      mover.facing = event.facing || 'down';
-      return mover;
     }
     // Walking towards a door: once a transfer whose destination is fixed is within PRELOAD_DISTANCE cells, its map is built in
     // the background so the switch finds it ready.
@@ -2571,55 +2155,6 @@ export async function startMwgPlayer(canvas, project) {
       this.stage.addChild(box);
       this.mapName = { box, frames: 0 };
     }
-    async openMenu() {
-      this.hideMapName();
-      const database = project.database || {};
-      if (!(database.actors && database.classes && database.items && database.skills)) return this.openSimpleMenu();
-      if (this.menuOpen) return undefined;
-      this.menuOpen = true;
-      const menuCommonEvents = [];
-      try {
-        if (!this.rpgExtra.party?.length) { const fallbackActor = findPlayerActor(project); if (fallbackActor) this.rpgExtra.party = [fallbackActor]; }
-        const party = [...(this.rpgExtra.party || [])];
-        const records = Object.fromEntries(party.map(id => [id, this.actorRecord(id)]));
-        const present = request => this.presentDialogue(request);
-        const menuState = { gold: this.rpgExtra.gold || 0 };
-        await runMenu({
-          database, records, party, items: this.rpgExtra.items, weapons: this.rpgExtra.weapons ||= {}, armors: this.rpgExtra.armors ||= {}, gold: menuState.gold, present,
-          variable: key => this.gameState.variable(String(key)),
-          hooks: {
-            listOrder: (className, entries) => this.rgss?.listHook?.(className, entries),
-            commonEvent: eventId => menuCommonEvents.push(Number(eventId)),
-            maxBattleMembers: this.maxBattleMembers(),
-            formation: this.rpgExtra.system?.formationAccess === false ? null : { get: () => this.rpgExtra.formation || 'default', set: name => { this.rpgExtra.formation = name; } },
-            save: this.rpgExtra.system?.saveAccess === false ? null : async () => { const slot = await this.pickSlot(present, { forSave: true }); if (slot) this.saveGame(slot); return Boolean(slot); },
-            load: this.savedSlots().size ? async () => { const slot = await this.pickSlot(present, { forSave: false }); if (slot) this.loadGame(slot); } : null,
-            options: () => this.optionsMenu(present),
-            toTitle: () => { try { this.saves.delete('runtime-transition'); } catch { /* headless */ } const url = new URL(globalThis.location.href); url.search = ''; url.searchParams.set('id', new URLSearchParams(globalThis.location.search).get('id') || ''); globalThis.location.href = url.toString(); }
-          }
-        });
-        this.rpgExtra.party = party;   // the Formation screen reorders it in place
-      } finally { this.menuOpen = false; this.confirmLock = true; this.confirmLockUntil = performance.now() + 180; }
-      for (const eventId of menuCommonEvents) await this.runCommonEvent(eventId);
-      return 'close';
-    }
-    // Options: the audio mixer (master / BGM / BGS / ME / SE, cycling 0-100 %, plus mute) and Always Dash.
-    async optionsMenu(present) {
-      if (!this.audio) {
-        const pickDash = createPicker(present, project.database?.system?.terms);
-        for (;;) { const entry = await pickDash('Options', [{ kind: 'alwaysDash', label: `Always Dash: ${this.playerOptions().alwaysDash ? 'on' : 'off'}` }]); if (!entry) return; this.setPlayerOption('alwaysDash', !this.playerOptions().alwaysDash); }
-      }
-      const pick = createPicker(present, project.database?.system?.terms);
-      const rows = [['master', 'Master'], ['bgm', project.database?.system?.terms?.messages?.bgmVolume || 'BGM Volume'], ['bgs', project.database?.system?.terms?.messages?.bgsVolume || 'BGS Volume'], ['me', project.database?.system?.terms?.messages?.meVolume || 'ME Volume'], ['se', project.database?.system?.terms?.messages?.seVolume || 'SE Volume']];
-      for (;;) {
-        const entry = await pick('Options', [...rows.map(([kind, label]) => ({ kind, label: `${label}: ${Math.round(this.audio.volumes[kind] * 100)}%` })), { kind: 'mute', label: `Mute: ${this.audio.volumes.muted ? 'on' : 'off'}` }, { kind: 'alwaysDash', label: `Always Dash: ${this.playerOptions().alwaysDash ? 'on' : 'off'}` }, { kind: 'commandRemember', label: `Command Remember: ${this.playerOptions().commandRemember ? 'on' : 'off'}` }]);
-        if (!entry) return;
-        if (entry.kind === 'alwaysDash') { this.setPlayerOption('alwaysDash', !this.playerOptions().alwaysDash); continue; }
-        if (entry.kind === 'commandRemember') { this.setPlayerOption('commandRemember', !this.playerOptions().commandRemember); continue; }
-        if (entry.kind === 'mute') this.audio.toggleMute();
-        else { const next = (Math.round(this.audio.volumes[entry.kind] * 4) + 1) % 5; this.audio.setVolume(entry.kind, next / 4); }
-      }
-    }
     openSimpleMenu() {
       return new Promise(resolve => {
         this.dialogue = true;
@@ -2654,48 +2189,6 @@ export async function startMwgPlayer(canvas, project) {
       const to = { x: this.cameraPan.x + vector[0] * distance * tileSize, y: this.cameraPan.y + vector[1] * distance * tileSize };
       if (!(duration > 0) || !distance) { this.cameraPan = to; this.panTween = null; this.updateCamera(); return Promise.resolve(); }
       return this.startPanTween(to, duration, command.wait === true);
-    }
-    // 2000/2003 Flash Sprite: a coloured, additive copy of the character's sprite that fades out over the duration (colour and
-    // strength run 0-31).
-    flashSprite(spec, state) {
-      const resolve = operand => {
-        if (!operand || typeof operand !== 'object') return operand;
-        let id = Number(operand.variable !== undefined ? state?.game?.variable?.(String(operand.variable)) ?? 0
-          : operand.switch !== undefined ? operand.indirect
-            ? state?.game?.variable?.(String(operand.switch)) ?? 0
-            : operand.switch : operand.value ?? 0);
-        if (operand.variable !== undefined && operand.indirect) id = Number(state?.game?.variable?.(String(id)) ?? 0);
-        if (operand.switch !== undefined) return state?.game?.switch?.(String(id)) ? 1 : 0;
-        return id;
-      };
-      let { target, color, power, duration, wait } = spec;
-      target = resolve(target);
-      color = (color || []).map(resolve);
-      power = resolve(power);
-      if (typeof target === 'number') target = target === 10001 ? 'player'
-        : target === 10002 ? 'vehicle:boat' : target === 10003 ? 'vehicle:ship'
-          : target === 10004 ? 'vehicle:airship'
-            : target === 10005 || target === 0 ? String(this.currentEvent?.id ?? 'player') : String(target);
-      const source = target === 'player' ? this.player
-        : String(target).startsWith('vehicle:')
-          ? this.vehicleSprites?.find(entry => entry.name === String(target).slice('vehicle:'.length))?.sprite
-          : (this.eventSprites || []).find(entry => String(entry.event.id) === String(target))?.sprite;
-      if (!source?.texture || !(duration > 0)) return Promise.resolve();
-      const to255 = value => Math.min(255, Math.round(value * 255 / 31));
-      const overlay = new mwg.TintedSprite({ texture: source.texture });
-      overlay.width = source.width; overlay.height = source.height; overlay.x = source.x; overlay.y = source.y;
-      overlay.anchor?.set(source.anchor?.x ?? 0, source.anchor?.y ?? 0);
-      overlay.tint = (to255(color[0]) << 16) | (to255(color[1]) << 8) | to255(color[2]);
-      overlay.blendMode = 'add';
-      overlay.zIndex = (source.zIndex || 0) + 1;
-      const strength = Math.min(1, power / 31);
-      overlay.alpha = strength;
-      this.world.addChild(overlay);
-      this.spriteFlashes ||= [];
-      return new Promise(resolve => {
-        this.spriteFlashes.push({ overlay, source, strength, duration, elapsed: 0, resolve });
-        if (!wait) resolve();
-      });
     }
     // 2000/2003 Pan Screen: Lock freezes the camera where it is while the hero walks on, Unlock lets it follow again, and Return
     // brings the camera back onto the hero (unlocking it) at the given speed.
@@ -2822,38 +2315,6 @@ export async function startMwgPlayer(canvas, project) {
       this.tileMap.setTile(`rpgm-${layer}`, x, y, above ? mwg.EMPTY : frame);
       this.aboveMap.setTile('rpgm-above-0', x, y, above ? frame : mwg.EMPTY);
     }
-    // Maniac Edit Picture: writes width x height pixels, one 0xAARRGGBB value per variable starting at `firstVariable`, into the
-    // picture's own canvas (an image picture is first copied onto one, so the shared texture stays untouched). Flags: opaque replaces
-    // the area with fully opaque pixels, over draws without clearing, neither clears the area then draws over.
-    editPicture(state, spec) {
-      const sprite = this.picture(spec.id);
-      if (!sprite) return;
-      if (!sprite.mwgpCanvas) {
-        const resource = sprite.texture?.source?.resource;
-        const width = Math.round(sprite.texture?.width || resource?.width || 0), height = Math.round(sprite.texture?.height || resource?.height || 0);
-        if (!(width > 0 && height > 0)) return;
-        const canvas = document.createElement('canvas');
-        canvas.width = width; canvas.height = height;
-        if (resource) canvas.getContext('2d').drawImage(resource, 0, 0);
-        sprite.mwgpCanvas = canvas;
-        sprite.setTexture(mwg.Texture2D.from(canvas));
-      }
-      const canvas = sprite.mwgpCanvas, context = canvas.getContext('2d');
-      const patch = context.createImageData(spec.width, spec.height);
-      for (let i = 0; i < spec.width * spec.height; i++) {
-        const value = Math.trunc(Number(state.game.variable(String(spec.firstVariable + i)))) | 0;
-        patch.data.set([(value >> 16) & 255, (value >> 8) & 255, value & 255, spec.opaque ? 255 : (value >>> 24) & 255], i * 4);
-      }
-      if (spec.opaque) context.putImageData(patch, spec.x, spec.y);
-      else {
-        const layer = document.createElement('canvas');
-        layer.width = spec.width; layer.height = spec.height;
-        layer.getContext('2d').putImageData(patch, 0, 0);
-        if (!spec.over) context.clearRect(spec.x, spec.y, spec.width, spec.height);
-        context.drawImage(layer, spec.x, spec.y);
-      }
-      sprite.texture.source?.update?.();
-    }
     // Maniac Edit Picture (Tile): draw map-chip tiles into a picture in the chipset's native 16px grid.
     drawTilePicture(state, spec) {
       const sprite = this.picture(Number(spec.id));
@@ -2896,42 +2357,6 @@ export async function startMwgPlayer(canvas, project) {
       sprite.setTexture(mwg.Texture2D.from(canvas));
       sprite.texture.source?.update?.();
     }
-    // Maniac Show String Picture: the text drawn onto a canvas and shown as picture `id` (so Move, Tint, Erase and Change Picture Id
-    // act on it). The window skin, gradient text, letter and line spacing, effects and blend modes are not drawn; a dark translucent
-    // frame stands for the window frame.
-    showStringPicture(state, spec) {
-      const strings = this.rpgExtra.strings || {};
-      const text = spec.text.literal !== undefined ? spec.text.literal
-        : spec.text.ref !== undefined ? String(strings[Number(spec.text.ref)] ?? '')
-          : String(strings[Math.trunc(Number(state.game.variable(spec.text.refVar)))] ?? '');
-      const lines = text.split('\n');
-      const size = spec.fontSize > 0 ? spec.fontSize : 12, lineHeight = Math.round(size * 1.4), margin = spec.frame ? 6 : 0;
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      ctx.font = `${spec.bold ? 'bold ' : ''}${size}px sans-serif`;
-      const textWidth = Math.ceil(Math.max(1, ...lines.map(line => ctx.measureText(line).width)));
-      canvas.width = Math.max(1, spec.width > 0 ? spec.width : textWidth + margin * 2);
-      canvas.height = Math.max(1, spec.height > 0 ? spec.height : lines.length * lineHeight + margin * 2);
-      const draw = canvas.getContext('2d');
-      if (spec.frame) { draw.fillStyle = 'rgba(16, 16, 40, 0.75)'; draw.fillRect(0, 0, canvas.width, canvas.height); }
-      draw.font = ctx.font; draw.textBaseline = 'top';
-      lines.forEach((line, index) => {
-        const y = margin + index * lineHeight;
-        if (spec.shadow) { draw.fillStyle = 'rgba(0, 0, 0, 0.8)'; draw.fillText(line, margin + 1, y + 1); }
-        draw.fillStyle = '#ffffff'; draw.fillText(line, margin, y);
-      });
-      this.cancelPictureTween(spec.id);
-      const origin = spec.origin === 1 ? 0.5 : 0;
-      const sprite = this.pictures.show(String(spec.id), this.pictureOptions({
-        texture: mwg.Texture2D.from(canvas), x: spec.x, y: spec.y, originX: origin, originY: origin,
-        scaleX: spec.magnify / 100, scaleY: spec.magnify / 100,
-        alpha: Math.max(0, Math.min(1, (100 - spec.transparency) / 100)), rotation: 0,
-        zIndex: Number(spec.id),
-      }));
-      sprite.mwgpCanvas = canvas;
-      sprite.setTone(null);
-      sprite.pictureRotateSpeed = 0;
-    }
     // Maniac Rewrite Map: cells outside the map are left alone; range mode reads one tile index per cell.
     rewriteMap(state, spec) {
       const read = operand => Math.trunc(Number(typeof operand === 'number' ? operand : operand.value !== undefined ? operand.value
@@ -2954,27 +2379,6 @@ export async function startMwgPlayer(canvas, project) {
         this.paintTile(spec.layer, mapX, mapY, tileFrame);
       }
     }
-    // 2000/2003 Simulated Attack: the engine uses the actor's current DEF/SPI,
-    // including equipment and states, then applies its single integer variance roll.
-    simulatedAttack(state, spec) {
-      for (const id of this.actorTargets(state, { scope: spec.scope, actor: spec.actor })) {
-        const record = this.actorRecord(id);
-        const battle = { database: project.database || {}, rng: Math.random, variable: key => state.game.variable(String(key)), terms: project.database?.system?.terms || {}, items: this.rpgExtra.items || {} };
-        const battler = new ActorBattler(battle, Number(id), record, 0);
-        let damage = Math.max(0, Number(spec.atk || 0)
-          - Math.trunc(battler.param(3) * Number(spec.def || 0) / 400)
-          - Math.trunc(battler.param(5) * Number(spec.spi || 0) / 800));
-        const variance = Number(spec.variance || 0);
-        if (variance > 0 && damage > 0) {
-          const adjustment = Math.max(1, Math.trunc(variance * damage / 10));
-          damage += Math.floor(Math.random() * (adjustment + 1)) - Math.floor(adjustment / 2);
-        }
-        damage = Math.max(0, damage);
-        record.hp = Math.max(0, record.hp - damage);
-        record.dead = record.hp <= 0;
-        if (spec.variable !== undefined) state.game.setVariable?.(String(spec.variable), damage);
-      }
-    }
     swapEvents({ a, b }) { // 2000/2003 Trade Event Locations: the two characters trade cells, like the engine's MoveTo pair
       if (a === b) return;
       const at = id => id === 'player' ? { x: this.mover.x, y: this.mover.y }
@@ -2988,131 +2392,6 @@ export async function startMwgPlayer(canvas, project) {
       if (b === 'player') { this.mover.x = x; this.mover.y = y; position.x = x; position.y = y; }
       else { second.x = x; second.y = y; }
       this.updateCamera();
-    }
-    applyInventory(state, command) {
-      const extra = this.rpgExtra;
-      if (command.changeGold !== undefined) extra.gold = Math.max(0, extra.gold + this.resolveAmount(state, command.changeGold));
-      for (const [key, store] of [['changeItem', 'items'], ['changeWeapon', 'weapons'], ['changeArmor', 'armors']]) {
-        const change = command[key];
-        if (change === undefined) continue;
-        // An id named by a variable (2000/2003): the shared id space says which store holds it.
-        const named = change.idVariable !== undefined ? Number(state.game.variable(String(change.idVariable)) ?? 0) : null;
-        const kindOfId = named === null ? null : Number(project.itemKinds?.[named] || 0);
-        if (named !== null && key === 'changeItem' && kindOfId) { this.applyInventory(state, { [kindOfId === 1 ? 'changeWeapon' : 'changeArmor']: { id: named, amount: change.amount } }); continue; }
-        const id = String(named ?? change.id);
-        extra[store][id] = Math.max(0, (extra[store][id] || 0) + this.resolveAmount(state, change.amount));
-        if (extra[store][id] === 0) delete extra[store][id];
-      }
-      if (command.changeParty) {
-        const id = command.changeParty.actorVariable !== undefined ? Number(state.game.variable(String(command.changeParty.actorVariable)) ?? 0) : Number(command.changeParty.actorId);
-        const party = command.changeParty.add
-          ? (extra.party.includes(id) ? extra.party : [...extra.party, id])
-          : extra.party.filter(member => member !== id);
-        if (party.length !== extra.party.length || party.some((member, index) => member !== extra.party[index])) {
-          extra.party = party;
-          // Game_Followers.refresh runs whenever the party changes. Rebuild now so
-          // added/removed members and a new leader are reflected immediately.
-          this.refreshPartyVisuals();
-        }
-      }
-    }
-    actorRecord(id) {
-      const key = String(id);
-      if (!this.rpgExtra.actors[key]) {
-        const actor = project.database?.actors?.[Number(id)];
-        const klass = project.database?.classes?.[Number(actor?.classId)];
-        const level = Math.max(1, Number(actor?.initialLevel || 1));
-        // Parameters resolve through the one rule the battle uses too (battle.js actorParamBase):
-        // XP's per-actor tables, MV's class curves, a Studio scalar edit, plus the MV `bparams` bonus.
-        const maxHp = Math.max(1, actorParamBase(actor, klass, 0, level) || 100);
-        const maxMp = Math.max(0, actorParamBase(actor, klass, 1, level));
-        // The database profile is the actor's starting profile text (Game_Actor#initialize); Change
-        // Actor Text events overwrite the record, and the Status screen shows it.
-        this.rpgExtra.actors[key] = { states: [], skills: [], equips: startingEquips(actor), profile: String(actor?.profile || ''), level, classId: Number(actor?.classId || 0), hp: maxHp, maxHp, mp: maxMp, maxMp };
-      }
-      return this.rpgExtra.actors[key];
-    }
-    refreshActorStats(id, record) {
-      const actor = project.database?.actors?.[Number(id)];
-      const classId = Number(record.classId || actor?.classId || 0);
-      const klass = project.database?.classes?.[classId];
-      const level = Math.max(1, Number(record.level || actor?.initialLevel || 1));
-      record.maxHp = Math.max(1, actorParamBase(actor, klass, 0, level) || record.maxHp || 100);
-      record.maxMp = Math.max(0, actorParamBase(actor, klass, 1, level) || record.maxMp || 0);
-      record.hp = Math.max(0, Math.min(record.maxHp, Number(record.hp ?? record.maxHp)));
-      record.mp = Math.max(0, Math.min(record.maxMp, Number(record.mp ?? record.maxMp)));
-      record.dead = record.hp <= 0;
-    }
-    applyActor(state, command) {
-      // Only states/skills/equipment/profile are modeled: the corpus never
-      // touches HP/MP/EXP/levels through these codes, and Recover All's HP/MP
-      // half has no model — it clears states, which is the observable part.
-      if (command.changeHp) {
-        const spec = command.changeHp;
-        for (const id of this.actorTargets(state, spec)) {
-          const record = this.actorRecord(id);
-          let amount = this.resolveAmount(state, spec.amount) * (Number(spec.sign) < 0 ? -1 : 1);
-          if (amount < 0 && spec.allowDeath !== true && record.hp <= -amount) amount = 1 - record.hp;
-          record.hp = Math.max(0, Math.min(record.maxHp, record.hp + amount));
-          record.dead = record.hp <= 0;
-        }
-      }
-      if (command.changeLevel) {
-        const spec = command.changeLevel;
-        for (const id of this.actorTargets(state, spec)) {
-          const record = this.actorRecord(id);
-          record.level = Math.max(1, Number(record.level || 1) + this.resolveAmount(state, spec.amount) * (Number(spec.sign) < 0 ? -1 : 1));
-          this.refreshActorStats(id, record);
-        }
-      }
-      if (command.changeClass) {
-        const spec = command.changeClass;
-        const ids = spec.party ? [...(this.rpgExtra.party || [])] : [spec.actorVariable !== undefined ? Number(state.game.variable(String(spec.actorVariable)) ?? 0) : spec.actor];
-        for (const id of ids) { const record = this.actorRecord(id);
-          record.classId = Number(spec.classId);
-          if (project.database?.classes?.[record.classId]?.battleCommands) record.battleCommands = [...project.database.classes[record.classId].battleCommands];
-          this.refreshActorStats(id, record); }
-      }
-      if (command.changeState) {
-        for (const id of this.actorTargets(state, command.changeState)) {
-          const record = this.actorRecord(id);
-          record.states = command.changeState.add
-            ? (record.states.includes(command.changeState.state) ? record.states : [...record.states, command.changeState.state])
-            : record.states.filter(stateId => stateId !== command.changeState.state);
-        }
-      }
-      if (command.recoverAll) for (const id of this.actorTargets(state, command.recoverAll)) {
-        const record = this.actorRecord(id);
-        record.states = []; record.hp = record.maxHp; record.mp = record.maxMp; record.dead = false;
-      }
-      if (command.changeSkill) {
-        for (const id of this.actorTargets(state, command.changeSkill)) {
-          const skill = command.changeSkill.skillVariable !== undefined ? Number(state.game.variable(String(command.changeSkill.skillVariable)) ?? 0) : command.changeSkill.skill;
-          if (!Number.isInteger(skill) || skill <= 0) { console.warn(`MWGP changeSkill names an invalid skill id ${skill}; skipping`); continue; }
-          const record = this.actorRecord(id);
-          record.skills = command.changeSkill.learn
-            ? (record.skills.includes(skill) ? record.skills : [...record.skills, skill])
-            : record.skills.filter(skillId => skillId !== skill);
-        }
-      }
-      if (command.changeEquipment) {
-        let { actor, slot, item } = command.changeEquipment;
-        if (command.changeEquipment.itemVariable !== undefined) {
-          item = Number(state.game.variable(String(command.changeEquipment.itemVariable)) ?? 0);
-          const itemKind = Number(project.itemKinds?.[item] || 0);
-          slot = itemKind === 1 ? 1 : itemKind;
-          if (!itemKind) { console.warn('MWGP equipment variable names an id that is not a weapon or armor', item); return; }
-        }
-        const { party, actorVariable } = command.changeEquipment;
-        const ids = party ? [...(this.rpgExtra.party || [])] : [actorVariable !== undefined ? Number(state.game.variable(String(actorVariable)) ?? 0) : actor];
-        for (const id of ids) {
-          const record = this.actorRecord(id);
-          if (Number(slot) === 6) record.equips = {};   // take off everything
-          else if (item) record.equips[String(slot)] = { id: Number(item), kind: Number(slot) === 1 ? 'weapon' : 'armor' };
-          else delete record.equips[String(slot)];
-        }
-      }
-      if (command.changeProfile) this.actorRecord(command.changeProfile.actor).profile = command.changeProfile.profile;
     }
     // ---- system settings (commands 132-140, 216, 281, 323 and the access flags 134-137) ------------------
     // Game_System keeps these; saves round-trip them through rpgExtra.system. Only menuAccess, saveAccess and
@@ -3160,26 +2439,6 @@ export async function startMwgPlayer(canvas, project) {
       if (key === 'encounterAccess') this.rearmEncounter();
       if (/^vehicleImage:[012]$/.test(String(key))) this.refreshVehicleSprites();
     }
-    // 312 MP, 315 EXP, 317 parameter, 326 TP. TP has no battle model, so it is only recorded on the actor.
-    applyActorStat(state, spec) {
-      for (const id of this.actorTargets(state, spec)) {
-        const record = this.actorRecord(id);
-        const amount = this.resolveAmount(state, spec.amount) * (Number(spec.sign) < 0 ? -1 : 1);
-        if (spec.stat === 'mp') record.mp = Math.max(0, Math.min(record.maxMp, Number(record.mp ?? record.maxMp) + amount));
-        else if (spec.stat === 'tp') record.tp = Math.max(0, Math.min(100, Number(record.tp || 0) + amount));
-        else if (spec.stat === 'param') { const bonus = (record.paramPlus ||= {}); bonus[spec.param] = Number(bonus[spec.param] || 0) + amount; }
-        else if (spec.stat === 'exp') {
-          // Game_Actor.changeExp(currentExp + value): the level follows the experience table.
-          const klass = project.database?.classes?.[Number(record.classId || 0)];
-          const before = Number(record.level || 1);
-          record.exp = Math.max(0, Number(record.exp ?? expForLevel(klass, before)) + amount);
-          const max = Number(project.database?.actors?.[Number(id)]?.maxLevel || 99);
-          while (record.level < max && record.exp >= expForLevel(klass, record.level + 1)) record.level++;
-          while (record.level > 1 && record.exp < expForLevel(klass, record.level)) record.level--;
-          if (record.level !== before) this.refreshActorStats(id, record);
-        }
-      }
-    }
     // Sprite_Timer: a small dark band with the M:SS count, top right, above the map and below the windows;
     // the second timer stacks underneath while it works.
     showTimer(id = 0) {
@@ -3198,24 +2457,6 @@ export async function startMwgPlayer(canvas, project) {
         this.timerBoxes[id] = { box, label, shown: null };
         this.updateTimerDisplay(id, true);
       } catch { this.timerBoxes[id] = null; }
-    }
-    // 261 Play Movie: a full-screen <video> over the canvas, awaited to its end. A missing file or a blocked
-    // playback resolves at once with a warning, so an event never hangs on it. A click skips it.
-    playMovie({ name }) {
-      const url = project.assets ? `${project.assets.root}/movies/${encodeURIComponent(name)}.webm` : null;
-      if (!url || typeof document === 'undefined') { console.warn(`MWGP movie '${name}' cannot be played here`); return Promise.resolve(); }
-      return new Promise(resolve => {
-        const video = document.createElement('video');
-        Object.assign(video.style, { position: 'fixed', inset: '0', width: '100%', height: '100%', background: '#000', zIndex: 9999, objectFit: 'contain' });
-        video.src = assetUrl(url); video.autoplay = true; video.playsInline = true;
-        let finished = false;
-        const done = () => { if (finished) return; finished = true; video.remove(); resolve(); };
-        video.addEventListener('ended', done);
-        video.addEventListener('click', done);
-        video.addEventListener('error', () => { console.warn(`MWGP movie '${name}' failed to load`); done(); });
-        document.body.appendChild(video);
-        video.play?.().catch(() => { console.warn(`MWGP movie '${name}' was blocked from playing`); done(); });
-      });
     }
     // ---- battle status panel: name, HP / MP / TP gauges (the engine's gauge colours) -------------------------------
     // Top right of the stage, clear of the message box at the bottom. One row per battle member.
@@ -3258,35 +2499,11 @@ export async function startMwgPlayer(canvas, project) {
       this.battleStatus = { panel, rows };
       this.refreshBattleStatus();
     }
-    updateBattlePoses(dt) {
-      const database = project.database;
-      for (const entry of this.battleActorSprites || []) {
-        if (!entry.sheet) continue;
-        entry.motion ||= { name: 'wait', elapsed: 0, oneShot: false };
-        const current = entry.motion;
-        if (!current.oneShot && !entry.hold) {
-          // An idle pose follows the battler: dead, asleep, guarding, dying...
-          const idle = svIdleMotion(entry.actor, database);
-          if (current.name !== idle) { current.name = idle; current.elapsed = 0; }
-        }
-        current.elapsed += dt;
-        const { pattern, done } = svPattern(current.name, current.elapsed);
-        if (done) { entry.motion = { name: entry.hold || svIdleMotion(entry.actor, database), elapsed: 0, oneShot: false }; continue; }
-        const texture = entry.sheet.get(svCell(current.name, pattern));
-        if (texture && entry.sprite.texture !== texture) entry.sprite.texture = texture;
-      }
-    }
     battlePointFor(battler) {
       const sprite = this.battleSpriteFor(battler);
       if (sprite) return { x: sprite.fxBase?.x ?? sprite.x, y: (sprite.fxBase?.y ?? sprite.y) - (sprite.height || 0) / 2, feetY: sprite.fxBase?.y ?? sprite.y, height: sprite.height || 0, sprite };
       const index = Number(battler.index || 0);
       return battler.isActor ? { x: game.width * 0.78, y: game.height * (0.45 + index * 0.06), feetY: game.height * (0.5 + index * 0.06), height: 0 } : { x: game.width * (0.25 + index * 0.1), y: game.height * 0.4, feetY: game.height * 0.45, height: 0 };
-    }
-    battleUse({ subject, item, isItem }) {
-      if (subject.isActor) this.svMotion(subject, svActionMotion(subject, item, isItem, project.database));
-      // The attacker steps toward the enemy (actors move left, enemies right) and back.
-      const sprite = this.battleSpriteFor(subject);
-      if (sprite) this.battleMotion(sprite, { kind: 'step', dx: (subject.isActor ? -1 : 1) * 24 * (sprite.scale?.x || 1), dur: 0.35 });
     }
     // The animation's sheets load on first use (only the current map's event animations are preloaded).
     async playBattleAnimation(id, point) {
@@ -3323,18 +2540,6 @@ export async function startMwgPlayer(canvas, project) {
       else value = tile(5);
       state.game.setVariable(String(spec.variable), value);
     }
-    // 104 Select Item: picks from the inventory items of one item type (1 regular, 2 key, 3 hidden A, 4 hidden B)
-    // and stores the item id in the variable, 0 when cancelled.
-    async selectItem(state, spec) {
-      const items = project.database?.items || {};
-      const owned = Object.entries(this.rpgExtra.items || {}).filter(([id, count]) => count > 0 && Number(items[id]?.itypeId ?? 1) === Number(spec.itemType));
-      if (!owned.length) { state.game.setVariable(String(spec.variable), 0); return; }
-      const pick = createPicker(request => this.presentDialogue(request), project.database?.system?.terms);
-      const chosen = await pick('', owned.map(([id, count]) => ({ label: `${items[id]?.name || `#${id}`} ×${count}`, id: Number(id) })));
-      state.game.setVariable(String(spec.variable), chosen?.id ?? 0);
-    }
-    // Game_Party.maxBattleMembers: 4 in the engine; a project or plugin setting (`system.maxBattleMembers`) may raise it.
-    maxBattleMembers() { return Math.max(1, Number(this.rpgExtra.system?.maxBattleMembers ?? project.database?.system?.maxBattleMembers ?? 4)); }
     // EasyRPG Destroy Map Event: the same removal as Erase Event, for the event named by id (or by a variable's value).
     destroyMapEvent(state, spec) {
       let id = spec.idVar !== undefined ? Number(state.game.variable(spec.idVar)) : Number(spec.id);
@@ -3379,30 +2584,6 @@ export async function startMwgPlayer(canvas, project) {
         ? game.height / 2
         : animation.position === 2 ? origin.feetY : animation.position === 0 ? origin.feetY - origin.h : origin.feetY - origin.h / 2;
       return this.playAnimationAt({ ...command, x: animation.position === 3 ? game.width / 2 : origin.x, y: anchorY });
-    }
-    playAnimationAt(command) {
-      const animation = project.database?.animations?.[command.animation];
-      if (!animation) {
-        console.warn(`MWGP animation ${command.animation} has no data; skipping`);
-        return Promise.resolve();
-      }
-      const frames = animation.frames || [];
-      const container = new mwg.Container2D();
-      container.x = Number(command.x || 0);
-      container.y = Number(command.y || 0);
-      const parent = command.parent || this.overlayLayer;
-      parent.addChild(container);
-      // MV advances animation frames at ~12fps; timings (per-frame SE/flash)
-      // have no player equivalent and are skipped.
-      const duration = Math.max(0.1, frames.length / 12);
-      return new Promise(resolve => {
-        this.overlayAnims.push({
-          kind: 'animation', container, parent, animation, frames, frameCount: frames.length,
-          fps: 12, elapsed: 0, duration,
-          lastFrame: -1, resolve: command.wait ? resolve : null
-        });
-        if (!command.wait) resolve();
-      });
     }
     drawOverlayFrame(anim, frame) {
       if (anim.kind === 'balloon') {
@@ -3502,30 +2683,6 @@ export async function startMwgPlayer(canvas, project) {
         if (slot > 0) this.flashTitle(`✓ Saved (file ${slot})`);
       } catch (error) { console.error('MWGP save failed', error); this.flashTitle('✗ Save failed — see console (F12)'); }
     }
-    // ---- save files: SLOT_COUNT numbered slots, each with a one-line summary ---------------------------------
-    slotLeader() {
-      const id = Number((this.rpgExtra.party || [])[0]);
-      const actor = project.database?.actors?.[id];
-      return actor ? { name: actor.name, level: Number(this.rpgExtra.actors?.[String(id)]?.level || actor.initialLevel || 1), hp: Number(this.rpgExtra.actors?.[String(id)]?.hp || 0) } : null;
-    }
-    slotLabel(slot, item) {
-      if (!item) return `File ${slot}: —`;
-      if (slot === 0) slot = 'Autosave';
-      const preview = item.meta?.preview || {};
-      const where = (project.maps || []).find(map => Number(map.id) === Number(preview.mapId))?.info?.name || `Map ${preview.mapId}`;
-      const who = preview.leader ? `${preview.leader.name} Lv${preview.leader.level}  ` : '';
-      return `File ${slot}: ${who}${where}  ${new Date(item.meta.savedAt).toLocaleString()}`;
-    }
-    // Asks which file (paged); `forSave` lists empty slots too. Resolves to the slot number or null.
-    async pickSlot(present, { forSave }) {
-      const slots = this.savedSlots();
-      const rows = [];
-      for (let slot = forSave ? 1 : 0; slot <= SLOT_COUNT; slot++) if (forSave || slots.has(slot)) rows.push({ slot, label: this.slotLabel(slot, slots.get(slot)) });
-      if (!rows.length) { await present({ text: 'No saved games yet.' }); return null; }
-      const pick = createPicker(present, project.database?.system?.terms);
-      const chosen = await pick(forSave ? (project.database?.system?.terms?.messages?.saveMessage || 'Which file would you like to save to?') : (project.database?.system?.terms?.messages?.loadMessage || 'Which file would you like to load?'), rows);
-      return chosen?.slot ?? null;
-    }
     loadGame(slot = this.lastSlot || 1) {
       try {
         const key = `slot-${slot}`;
@@ -3588,7 +2745,7 @@ export async function startMwgPlayer(canvas, project) {
       this.windows?.destroy();
     }
   };
-  installMethods(PlayerScene.prototype, pictureMethods, maniacMethods, battleMethods, effectMethods, movementMethods, eventMethods, systemMethods);
+  installMethods(PlayerScene.prototype, pictureMethods, maniacMethods, battleMethods, effectMethods, movementMethods, eventMethods, systemMethods, partyMethods);
   // What the scene cache needs to know about a built map. The class is reusable: entering it again only has to place the
   // player and start the events from their initial state; its atlases are freed when the cache lets it go.
   PlayerScene.cacheKey = `${Number(mapEntry.id)}:${params.has('tileset') ? params.get('tileset') : 'map'}`;
@@ -3736,64 +2893,12 @@ function freshExtraState() {
   };
 }
 
-function findPlayerActor(project) {
-  const sprite = project.playerSprite || {};
-  const actors = Object.values(project.database?.actors || {});
-  return Number(actors.find(actor => actor?.characterName === sprite.name && Number(actor.characterIndex) === Number(sprite.index))?.id || 1);
-}
-
-function makeBattleEnemy(enemy) {
-  const params = enemy.params || [];
-  return {
-    name: enemy.name || 'Ennemi',
-    hp: Math.max(1, Number(params[0] || 1)),
-    maxHp: Math.max(1, Number(params[0] || 1)),
-    atk: Number(params[2] || 1),
-    def: Number(params[3] || 0)
-  };
-}
-
 // The dialogue-driven battle fallback (no MV-style troop runner exists, see
 // roadmap item J): one duel per enemy, minimum 1 damage each way so every
 // battle terminates, flee offered only when the troops allow escape.
 // Exported pure-of-scene (the `present` dialogue seam is injected) so tests
 // can drive win/lose/escape deterministically. Consumes hero/enemies (hp).
 
-
-export async function runBattleFallback(setup, present) {
-  const { hero, enemies, canEscape, onTurn } = setup;
-  await present({ text: `Un combat commence contre ${enemies.map(enemy => enemy.name).join(', ')}.` });
-  for (const enemy of enemies) {
-    if (enemy.appeared === false) continue;
-    while (hero.hp > 0 && enemy.hp > 0) {
-      const choice = await present({
-        text: `${hero.name} (${hero.hp}/${hero.maxHp}) — ${enemy.name} (${enemy.hp}/${enemy.maxHp})`,
-        choices: [{ text: 'Attaquer', value: 0 }, ...(canEscape ? [{ text: 'Fuir', value: 1 }] : [])]
-      });
-      if (Number(choice) === 1) {
-        await present({ text: `${hero.name} s'enfuit.` });
-        return 'escape';
-      }
-      const damage = Math.max(1, hero.atk - Math.floor(enemy.def / 2));
-      enemy.hp = Math.max(0, enemy.hp - damage);
-      await present({ text: `${hero.name} inflige ${damage} dégâts à ${enemy.name}.` });
-      if (enemy.hp <= 0) {
-        await present({ text: `${enemy.name} est vaincu.` });
-        break;
-      }
-      const retaliation = Math.max(1, enemy.atk - Math.floor(hero.def / 2));
-      hero.hp = Math.max(0, hero.hp - retaliation);
-      if (onTurn) await onTurn();
-      await present({ text: `${enemy.name} inflige ${retaliation} dégâts à ${hero.name}.` });
-    }
-    if (hero.hp <= 0) {
-      await present({ text: `${hero.name} est vaincu.` });
-      return 'lose';
-    }
-  }
-  await present({ text: 'Victoire !' });
-  return 'win';
-}
 
 // Clamps a map position into the map rectangle (floored). Pure so
 // tools/test-smoke.mjs can cover it in Node. Non-finite coordinates read as 0
@@ -3876,18 +2981,6 @@ export function transferTargetsOfPage(page) {
   walk(page.commands);
   transferTargetCache.set(page, targets);
   return targets;
-}
-
-// Starting equipment from a database actor row: converters store the five
-// loadout ids as numbers (weapon, shield, armor, helmet, accessory), which
-// become record slots 1-5; any other shape (MV objects, missing) seeds
-// nothing. Pure so tests can pin it; actorRecord applies it to new records.
-export function startingEquips(actor) {
-  const equips = {};
-  for (const [index, itemId] of (actor?.equips || []).entries()) {
-    if (typeof itemId === 'number' && itemId > 0 && index < 5) equips[String(index + 1)] = { id: itemId, kind: index === 0 ? 'weapon' : 'armor' };
-  }
-  return equips;
 }
 
 function flattenRpgmLayers(map) {
