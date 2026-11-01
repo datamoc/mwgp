@@ -417,9 +417,10 @@ manifest for `?id=`, then tries the real player and falls back on failure:
   primitives (`Game`, `Scene2D`, `TileMap`, `SpriteSheet`, `WindowStack`, `MessageBox`,
   `Rpg.GameState`, `Rpg.EventRunner`, `Rpg.GridMover`, `Rpg.activePage`, `SaveSystem`, `Input`,
   `Audio`, `Resources`). It reconstructs RPG Maker's A1–A4 autotile sheets into static atlases
-  client-side (`buildAutotileSheet` + the `FLOOR_AUTOTILE_TABLE`/`WALL_AUTOTILE_TABLE` shape
-  tables — mirrored in `4MWG/extracts/rpgm-autotiles.js` as a reference for upstreaming this
-  into `mwg` itself), drives events/dialogue/pictures/sound through the vocabulary above,
+  client-side (`src/player/autotile.js`: `buildAutotileSheet` and the draw-op maths; the floor and
+  wall shape tables are `mwg`'s own `RPGM_FLOOR_AUTOTILE_TABLE`/`RPGM_WALL_AUTOTILE_TABLE`, only the
+  waterfall table is local; `player-core.js` re-exports `autotileSource`/`autotileDrawOps` for the
+  tests), drives events/dialogue/pictures/sound through the vocabulary above,
   and carries `GameState` across map transfers (and Change Tileset, and loading a save on another map) by round-tripping
   through `SaveSystem` (`runtime-transition`) into a rebuilt scene: `startMwgPlayer` keeps the page, the `Game`, the
   audio manager and the loaded plugin/Ruby libraries, and `switchMap` builds the next map's scene (`buildScene`), points

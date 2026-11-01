@@ -7,14 +7,14 @@
 //   param 1 mmp   = maxsp            param 5 mdf = mdef         (weapon/armor/state `*_plus`/`*_rate` map the same way)
 //   param 2 atk   = atk (weapon)     param 6 agi = agi
 //   param 3 def   = pdef             param 7 luk = dex
-// Skill damage is written out as the XP formula (power + atk*atk_f%, minus the defence factors, scaled by the stat
-// factors) so the runner needs no XP-specific code. Every step of XP's `Game_Battler#skill_effect` runs in Ruby
-// Integers (`/` floors), so each division below is wrapped in `Math.floor` — a plain JS division would keep the
-// fraction and add a point Ruby never deals. The runner's own attack/guard skills and guard state get spare ids
-// (`system.battleIds`) because XP's own records already use ids 1 and 2. Those spare records stand in for XP's own
-// *basic actions* — attack is `Game_Battler#attack_effect` code, guard/escape/wait are `Game_BattleAction#basic`
-// values 1/2/3 — which the engine implements in Ruby and no table holds, so they are engine behaviour rather than
-// converted game data. Their numbers live here, once, and are covered by `npm test`.
+// Skill damage is written out as each engine's own formula — XP's power/rate shape, VX's base_damage with
+// its four *4, *2, *2, *1 stat terms — so the runner needs no XP- or VX-specific code. Every step runs in
+// Ruby Integers (`/` floors), so each division below is wrapped in `Math.floor`; a plain JS division would
+// keep the fraction and add a point Ruby never deals. The runner's own attack/guard skills and guard state
+// get spare ids (`system.battleIds`) because XP's own records already use ids 1 and 2. Those spare records
+// stand in for the engines' own *basic actions* — attack is `Game_Battler#attack_effect` /
+// `#make_attack_damage_value` code, guard/escape/wait are action values no table holds — so they are engine
+// behaviour rather than converted game data. Their numbers live here, once, and are covered by `npm test`.
 //
 // What the spare attack record can and cannot express (verified against the shipped `Game_Battler#attack_effect`):
 //   atk = [attacker.atk - self.pdef / 2, 0].max; damage = atk * (20 + attacker.str) / 20   -> the formula below
@@ -460,12 +460,22 @@ const VX_PARAM_ORDER = ['maxhp', 'maxmp', 'atk', 'def', 'spi', 'spi', 'agi', 'ag
 function vxFormula(record) {
   const base = numberOrZero(field(record, 'base_damage', 0));
   const factor = name => numberOrZero(field(record, name, 0));
-  if (base === 0 && !factor('atk_f') && !factor('spi_f') && !factor('agi_f')) return { formula: '0', type: 0 };
-  const stats = [['atk', factor('atk_f')], ['spi', factor('spi_f')], ['agi', factor('agi_f')]].filter(([, v]) => v)
-    .map(([name, v]) => `${name === 'spi' ? 'a.mat' : `a.${name}`} * ${v} / 100`);
-  const physical = field(record, 'physical_attack', false) === true || factor('atk_f') > 0;
-  const defence = physical ? `b.def * ${factor('atk_f') || 100} / 200` : `b.mdf * ${factor('spi_f') || 100} / 200`;
-  let text = `(${Math.abs(base)}${stats.length ? ` + ${stats.join(' + ')}` : ''} - ${defence})`;
+  const atkF = factor('atk_f'), spiF = factor('spi_f'), agiF = factor('agi_f');
+  if (base === 0 && !atkF && !spiF && !agiF) return { formula: '0', type: 0 };
+  const floor = text => `Math.floor(${text})`;
+  const physical = field(record, 'physical_attack', false) === true || atkF > 0;
+  // VX's Game_Battler#make_obj_damage_value, in Ruby Integers (every division floors):
+  //   base_damage + atk*4*atk_f/100 + spi*2*spi_f/100
+  //   - def*2*atk_f/100 - spi*1*spi_f/100     (both, unless the record ignores defence)
+  // clamped at 0 for a damaging record; a healing one (negative base) takes the user terms the other way
+  // and subtracts no defence at all.
+  const attack = [atkF ? `a.atk * 4 * ${atkF} / 100` : '', spiF ? `a.mat * 2 * ${spiF} / 100` : '', agiF ? `a.agi * ${agiF} / 100` : '']
+    .filter(Boolean).map(floor);
+  const ignoreDefence = field(record, 'ignore_defense', false) === true;
+  const defence = base > 0 && !ignoreDefence
+    ? [atkF ? `b.def * 2 * ${atkF} / 100` : '', spiF ? `b.mdf * 1 * ${spiF} / 100` : ''].filter(Boolean).map(floor)
+    : [];
+  let text = `(${Math.abs(base)}${attack.length ? ` + ${attack.join(' + ')}` : ''}${defence.length ? ` - ${defence.join(' - ')}` : ''})`;
   if (base > 0) text = `Math.max(${text}, 0)`;
   return { formula: text, type: base < 0 ? 3 : 1, physical };
 }
@@ -504,7 +514,11 @@ export function convertVxDatabaseTables(tables, { system, convertTroopCommands }
   const battleIds = { attackSkill: skills.length, guardSkill: skills.length + 1, escapeSkill: skills.length + 2, waitSkill: skills.length + 3, guardState: states.length };
   const database = { battleIds };
   database.skills = skills.map(skill => skill && { id: Number(field(skill, 'id')), name: String(field(skill, 'name', '')), description: String(field(skill, 'description', '')), iconIndex: numberOrZero(field(skill, 'icon_index', 0)), stypeId: 1, ...vxUsable(skill) });
-  database.skills[battleIds.attackSkill] = { id: battleIds.attackSkill, name: 'Attack', stypeId: 0, scope: 1, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 1, animationId: -1, damage: { type: 1, elementId: -1, formula: 'Math.max(a.atk * 2 - b.def, 0)', variance: 15, critical: false }, effects: [], message1: '', message2: '', note: '' };
+  // VX's own Attack is code, not data (Game_Battler#make_attack_damage_value):
+  //   damage = attacker.atk * 4 - self.def * 2, clamped at 0
+  //   critical: rand(100) < attacker.cri, then damage *= 3   (MV's multiplier too; cri is a weapon feature here)
+  //   apply_variance(damage, 20), apply_guard (halved)
+  database.skills[battleIds.attackSkill] = { id: battleIds.attackSkill, name: 'Attack', stypeId: 0, scope: 1, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 1, animationId: -1, damage: { type: 1, elementId: -1, formula: 'Math.max(a.atk * 4 - b.def * 2, 0)', variance: 20, critical: true }, effects: [], message1: '', message2: '', note: '' };
   database.skills[battleIds.guardSkill] = { id: battleIds.guardSkill, name: 'Guard', stypeId: 0, scope: 11, occasion: 1, mpCost: 0, tpCost: 0, speed: 2000, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [], message1: '', message2: '', note: '' };
   database.skills[battleIds.escapeSkill] = { id: battleIds.escapeSkill, name: 'Escape', stypeId: 0, scope: 11, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [{ code: 41, dataId: 0, value1: 0, value2: 0 }], message1: '', message2: '', note: '' };
   database.skills[battleIds.waitSkill] = { id: battleIds.waitSkill, name: 'Wait', stypeId: 0, scope: 0, occasion: 1, mpCost: 0, tpCost: 0, speed: 0, successRate: 100, repeats: 1, tpGain: 0, hitType: 0, animationId: 0, damage: { type: 0, elementId: 0, formula: '0', variance: 0, critical: false }, effects: [], message1: '', message2: '', note: '' };
