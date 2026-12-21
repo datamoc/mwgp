@@ -1,6 +1,8 @@
 // Running event pages: pages, loops, nested pages, scripts, plugin commands and the variable and actor commands they use.
 // Methods of PlayerScene (installed by player-core.js with installMethods); `this` is the scene.
 import { BreakLoopSignal, ExitEventSignal, JumpSignal, prepareEventCommands } from './event-commands.js';
+import { safeCharacterCell } from './sprite-helpers.js';
+import { characterCellIndex, characterDepth, characterPixelSize } from './geometry.js';
 
 export const eventMethods = {
     // MV refreshes the map when an event finishes: an autorun page whose
@@ -288,5 +290,189 @@ export const eventMethods = {
       } finally {
         this.commonEventDepth--;
       }
+    },
+
+    refreshEventSprites() {
+      const mwg = globalThis.mwg;
+      const { mapEntry, eventGeoms, eventSheets, fallbackSheetUrl, tileSize } = this.ctx;
+      const previous = new Map((this.eventSprites || []).map(entry => [String(entry.event.id), entry]));
+      const next = [];
+      for (const event of mapEntry?.mwgEvents || []) {
+        const old = previous.get(String(event.id));
+        if (this.erasedEvents?.has(event.id)) {
+          if (old) { for (const copy of old.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
+          continue;
+        }
+        const page = mwg.Rpg.activePage(event, this.gameState);
+        const image = event.routeImage || page?.image;
+        const geom = image && eventGeoms.get(image.name);
+        const sheet = image && eventSheets.get(image.name);
+        if (!image || !geom) {
+          if (old) { for (const copy of old.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
+          continue;
+        }
+        const direction = event.facing ? ({ down: 2, left: 4, right: 6, up: 8 }[event.facing] || image.direction) : image.direction;
+        const key = `${image.name}|${image.index}|${direction}|${image.pattern}`;
+        if (old?.visualKey === key) {
+          next.push(old);
+          continue;
+        }
+        if (old) { for (const copy of old.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } old.sprite.removeFromParent?.(); old.sprite.destroy?.(); }
+        // A referenced sheet can be absent from the project archive (stale
+        // authoring reference). Keep a loud, visible stand-in so the event
+        // stays findable and interactable — triggers are position-based —
+        // instead of silently vanishing.
+        const sprite = sheet
+          ? new mwg.TintedSprite({ texture: sheet.get(safeCharacterCell(sheet, characterCellIndex(geom, image.index, direction, image.pattern), image.name)) })
+          : new mwg.TintedSprite({ texture: mwg.Resources.texture(fallbackSheetUrl) });
+        if (!sheet) {
+          console.warn(`MWGP character sheet '${image.name}' is missing; using a placeholder sprite`);
+          sprite.tint = 0xff4fd8;
+        }
+        const size = characterPixelSize(geom, tileSize);
+        sprite.width = size.w; sprite.height = size.h; sprite.alpha = this.eventAlpha.get(String(event.id)) ?? 1; sprite.zIndex = characterDepth(event.y) + this.eventLayerOffset(event);
+        this.world.addChild(sprite);
+        next.push({ event, sprite, visualKey: key, ...size });
+      }
+      this.eventSprites = next;
+      this.updateCamera();
+    },
+
+    runEventAt(x, y, trigger) {
+      const mwg = globalThis.mwg;
+      const { mapEntry } = this.ctx;
+      const event = mapEntry?.mwgEvents?.find(candidate => candidate.x === x && candidate.y === y);
+      if (!event || this.erasedEvents.has(event.id)) return false;
+      const page = mwg.Rpg.activePage(event, this.gameState);
+      // Game_Player.startMapEvent(x, y, [1, 2]): walking into an event starts both its Player Touch and Event Touch pages.
+      const matches = page && (page.trigger === trigger || (trigger === 'touch' && page.trigger === 'eventTouch'));
+      if (!matches || (!page.commands?.length && !page.story)) return false;
+      this.runPage(page, event);
+      return true;
+    },
+
+    // Game_Event.checkEventTriggerTouch: an Event Touch page starts when its event moves onto the player's cell.
+    checkEventTouch(event) {
+      const mwg = globalThis.mwg;
+      const { position } = this.ctx;
+      if (event.x !== position.x || event.y !== position.y || this.eventRunning || this.dialogue || this.erasedEvents.has(event.id)) return;
+      const page = mwg.Rpg.activePage(event, this.gameState);
+      if (page?.trigger !== 'eventTouch' || (page.priorityType ?? 1) !== 1 || (!page.commands?.length && !page.story)) return;
+      this.runPage(page, event);
+    },
+
+    runAutorunEvents() {
+      const mwg = globalThis.mwg;
+      const { mapEntry } = this.ctx;
+      for (const event of mapEntry?.mwgEvents || []) {
+        // One corrupt event must never kill the boot scan: warn and continue.
+        try {
+          if (this.erasedEvents.has(event.id)) continue;
+          const page = mwg.Rpg.activePage(event, this.gameState);
+          if (page?.trigger === 'autorun' && (page.commands?.length || page.story)) this.runPage(page, event);
+        } catch (error) { console.warn('MWGP autorun event failed to start; skipping it', event?.id, error); }
+      }
+    },
+
+    runParallelEvents() {
+      const mwg = globalThis.mwg;
+      const { mapEntry } = this.ctx;
+      // This runs inside the frame loop: one corrupt event must never throw
+      // into it and freeze the game. Warn and continue instead.
+      for (const event of mapEntry?.mwgEvents || []) {
+        try {
+          if (this.erasedEvents.has(event.id)) continue;
+          const page = mwg.Rpg.activePage(event, this.gameState);
+          if (page?.trigger === 'parallel' && (page.commands?.length || page.story)) this.runPage(page, event);
+        } catch (error) { console.warn('MWGP parallel event failed to start; skipping it', event?.id, error); }
+      }
+    },
+
+    // Game_Event.lock / unlock: an event started by Action, Player Touch or Event Touch turns toward the player for the length of
+    // its page and goes back to the direction it had (unless its page fixes the direction).
+    lockEvent(event, page) {
+      const { position } = this.ctx;
+      if (!event || !['action', 'touch', 'eventTouch'].includes(page?.trigger) || page.movement?.directionFix || event.lockedFacing !== undefined) return;
+      const sx = event.x - position.x, sy = event.y - position.y;
+      const facing = Math.abs(sx) > Math.abs(sy) ? (sx > 0 ? 'left' : 'right') : sy !== 0 ? (sy > 0 ? 'up' : 'down') : null;
+      if (!facing) return;
+      event.lockedFacing = event.facing || null;
+      event.facing = facing;
+      this.refreshEventSprites();
+    },
+
+    async runEventPage(spec) {
+      const { mapEntry } = this.ctx;
+      const eventId = spec?.eventIdVar !== undefined
+        ? Number(this.gameState.variable(String(spec.eventIdVar)) || 0)
+        : spec?.eventId === 'self' ? this.currentEvent?.id : spec?.eventId;
+      const resolvedEventId = Number(eventId) === 10005 ? this.currentEvent?.id : eventId;
+      const event = (mapEntry?.mwgEvents || []).find(candidate => String(candidate.id) === String(resolvedEventId));
+      const pageNumber = Math.trunc(Number(spec?.pageVar !== undefined
+        ? this.gameState.variable(String(spec.pageVar))
+        : spec?.page));
+      const page = pageNumber > 0 ? event?.pages?.[pageNumber - 1] : null;
+      if (!page) { console.warn('MWGP called event page is unavailable on the current map', spec); return; }
+      this.eventPageDepth ||= 0;
+      if (this.eventPageDepth >= 32) { console.warn('MWGP called event page recursion exceeded 32 calls; stopping this branch', spec); return; }
+      this.eventPageDepth++;
+      try { await this.runNestedPage(page, this.currentEvent); }
+      finally { this.eventPageDepth--; }
+    },
+
+    // The map's events as the scene holds them (positions change with movement).
+    eventsOnMap() {
+      const { mapEntry } = this.ctx; return (mapEntry?.mwgEvents || []).map(event => ({ id: event.id, x: event.x, y: event.y })); },
+
+    // EasyRPG Clone Map Event: copies an event of this map onto a cell under a new id (an event already holding that id is
+    // replaced). A source on another map is not read. The copy's pages keep the source's own-switch conditions, so they
+    // answer the source event's self switches.
+    cloneMapEvent(state, spec) {
+      const { mapEntry } = this.ctx;
+      const read = operand => Math.trunc(Number(operand.variable !== undefined ? state.game.variable(operand.variable) : operand.value) || 0);
+      const mapId = read(spec.map), sourceId = read(spec.source), targetId = read(spec.target);
+      if (mapId !== 0 && mapId !== Number(mapEntry?.id)) { this.unsupportedCommand('cloneMapEvent', { map: mapId }); return; }
+      const events = mapEntry?.mwgEvents || [];
+      const source = events.find(event => Number(event.id) === sourceId);
+      if (!source || !(targetId > 0)) { console.warn(`MWGP cloneMapEvent: event ${sourceId} is not on this map or the new id ${targetId} is invalid; skipping`); return; }
+      const copy = JSON.parse(JSON.stringify(source));
+      copy.id = typeof source.id === 'string' ? String(targetId) : targetId;
+      copy.x = read(spec.x); copy.y = read(spec.y);
+      if (spec.name) copy.name = spec.name;
+      const existing = events.findIndex(event => Number(event.id) === targetId);
+      if (existing >= 0) {
+        const index = (this.eventSprites || []).findIndex(item => item.event === events[existing]);
+        if (index >= 0) { const [item] = this.eventSprites.splice(index, 1); for (const copy of item.wrapCopies || []) { copy.removeFromParent?.(); copy.destroy?.(); } item.sprite.removeFromParent?.(); item.sprite.destroy?.(); }
+        events.splice(existing, 1);
+      }
+      this.erasedEvents.delete(copy.id);
+      events.push(copy);
+      this.refreshEventSprites();
+    },
+
+    swapEvents({ a, b }) {
+      const { mapEntry, position } = this.ctx; // 2000/2003 Trade Event Locations: the two characters trade cells, like the engine's MoveTo pair
+      if (a === b) return;
+      const at = id => id === 'player' ? { x: this.mover.x, y: this.mover.y }
+        : (id === 'self' && this.currentEvent ? this.currentEvent
+          : (mapEntry?.mwgEvents || []).find(candidate => String(candidate.id) === String(id)));
+      const first = at(a), second = at(b);
+      if (!first || !second) { console.warn(`MWGP swapEvents target is not on this map ("${a}", "${b}"); skipping`); return; }
+      const x = first.x, y = first.y;
+      if (a === 'player') { this.mover.x = second.x; this.mover.y = second.y; position.x = second.x; position.y = second.y; }
+      else { first.x = second.x; first.y = second.y; }
+      if (b === 'player') { this.mover.x = x; this.mover.y = y; position.x = x; position.y = y; }
+      else { second.x = x; second.y = y; }
+      this.updateCamera();
+    },
+
+    // EasyRPG Destroy Map Event: the same removal as Erase Event, for the event named by id (or by a variable's value).
+    destroyMapEvent(state, spec) {
+      const { mapEntry } = this.ctx;
+      let id = spec.idVar !== undefined ? Number(state.game.variable(spec.idVar)) : Number(spec.id);
+      if (id === 0 || id === 10005) id = Number(this.currentEvent?.id);
+      const event = (mapEntry?.mwgEvents || []).find(candidate => Number(candidate.id) === id);
+      if (!event) { console.warn(`MWGP destroyMapEvent: no event ${id} on this map; skipping`); return; }
+      this.eraseEvent(event);
     },
 };

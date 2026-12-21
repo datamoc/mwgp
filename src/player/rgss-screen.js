@@ -47,7 +47,13 @@ export function createRgssScreen({ width = 640, height = 480, document: doc = ty
   const place = () => {
     const anchor = doc?.querySelector(anchorSelector);
     if (!anchor || !canvas) return;
-    const box = anchor.getBoundingClientRect(), parent = canvas.offsetParent?.getBoundingClientRect?.() || { left: 0, top: 0 };
+    let box = anchor.getBoundingClientRect(), parent = canvas.offsetParent?.getBoundingClientRect?.() || { left: 0, top: 0 };
+    // The stage is CSS-scaled (transform): the canvas lives inside it, so its offsets are in the stage's own
+    // unscaled pixels. Measure the anchor in the same layout units, or the scale is applied twice.
+    if (anchor.offsetParent && anchor.offsetParent === canvas.offsetParent && anchor.offsetWidth) {
+      box = { left: anchor.offsetLeft, top: anchor.offsetTop, width: anchor.offsetWidth, height: anchor.offsetHeight };
+      parent = { left: 0, top: 0 };
+    }
     // Letterboxed: the RGSS screen keeps its own aspect ratio inside the game canvas.
     const scale = Math.min(box.width / width, box.height / height) || 1;
     const shownWidth = width * scale, shownHeight = height * scale;
