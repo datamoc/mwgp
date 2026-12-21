@@ -292,7 +292,6 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       else if (code === 15) steps.push({ wait: Number(parameters?.[0] || 0) / FRAME_DIVISOR });
       else if (code === 41 && parameters?.[0]) {
         const name = String(parameters[0]);
-        characterNames.add(name);
         steps.push({ routeImage: { target: `event:${eventId}`, image: { name, index: Number(parameters[1] || 0), direction: 2, pattern: 1 } } });
       }
       else if (code === 45 && parameters?.[0]) steps.push({ script: convertScript(String(parameters[0]), 'call') });
@@ -575,12 +574,17 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
       }
       else if (step.code === 41 && step.parameters?.[0]) {
         const image = { name: String(step.parameters[0]), index: Number(step.parameters[1] || 0), direction: 2, pattern: 1 };
-        characterNames.add(image.name);
         commands.push({ routeImage: { target: routeTarget, image } });
       }
       else if (step.code === 44) {
         const audio = audioParams(step.parameters?.[0]);
-        if (audio) commands.push({ sound: audio });
+        if (audio) {
+          const sound = { sound: audio };
+          commands.push(sound);
+          // A repeated route is collapsed into one move command below; keep
+          // the sound inside that route so it runs once per repetition too.
+          repeatableSteps.push(sound);
+        }
       } else if (step.code === 45 && step.parameters?.[0]) {
         const ruby = String(step.parameters[0]);
         const script = convertScript(ruby, 'call');
@@ -588,7 +592,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
         repeatableSteps.push({ script });
       }
       else if (step.code !== 0) commands.push(unsupportedCommand(isVxLike ? 205 : 209, Number(step.code), mapId, eventId));
-      if (step.code >= 27 && (step.code !== 45 || !step.parameters?.[0])) routeOnly = false;
+      if (step.code >= 27 && step.code !== 44 && (step.code !== 45 || !step.parameters?.[0])) routeOnly = false;
     }
     if (field(route, 'repeat', false) === true) {
       if (routeOnly && repeatableSteps.length) return [{ move: { target: routeTarget, steps: repeatableSteps, repeat: true,
@@ -1030,7 +1034,7 @@ export async function convertRgss(extractedArg, outputArg, flags = []) {
     // shapes: the fallback maps above stay empty and no manifest carries markers.
     if (!unsupportedBranchFallbacks.size) { partial.delete(111); supported.add(111); }
     if (!unsupportedOperandFallbacks.size) { partial.delete(122); supported.add(122); }
-    for (const code of [202, 204]) {
+    for (const code of [202, 204, 209]) {
       const hasUnsupportedUse = [...unsupportedCommandFallbacks.keys()].some(key => key.startsWith(`${code}:`));
       const hasPartialUse = [...partialCommandFallbacks.keys()].some(key => key.startsWith(`${code}:`));
       if (!hasUnsupportedUse && !hasPartialUse) { partial.delete(code); supported.add(code); }

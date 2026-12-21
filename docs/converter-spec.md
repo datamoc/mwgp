@@ -216,6 +216,9 @@ unsupported`
 
 ## 5. XP/VX/Ace conversion (`convert-rgss.js` + `rgss-*.mjs`)
 
+The Ruby-to-JavaScript compiler provenance, pinned upstream revision and
+rebuild procedure are documented in [ruby2js.md](ruby2js.md).
+
 Input: an extracted RGSS tree (`Data/*.rxdata` XP, `*.rvdata` VX,
 `*.rvdata2` Ace), a project directory containing `Game.rgssa`/`Game.rgssad`/`Game.rgss2a`/
 `Game.rgss3a`, or one of those archive files directly. Raw archives are

@@ -43,11 +43,32 @@ try {
   const screenW = Number(project.display?.width) || 816, screenH = Number(project.display?.height) || 624;
   stage.style.width = screenW + 'px'; stage.style.height = screenH + 'px';
   const fitStage = () => {
+    if (document.fullscreenElement) {
+      // Fullscreen: the stage fills the screen, centred, black bars around it.
+      const k = Math.min(innerWidth / screenW, innerHeight / screenH);
+      stage.style.position = 'fixed'; stage.style.left = Math.round((innerWidth - screenW * k) / 2) + 'px'; stage.style.top = Math.round((innerHeight - screenH * k) / 2) + 'px';
+      stage.style.transform = 'scale(' + k + ')'; stage.parentElement.style.height = '';
+      return;
+    }
+    stage.style.position = ''; stage.style.left = ''; stage.style.top = '';
     const fixed = Number(new URLSearchParams(location.search).get('scale'));
     const k = fixed > 0 ? fixed : Math.max(0.25, Math.min((stage.parentElement.clientWidth || screenW) / screenW, (innerHeight - stage.getBoundingClientRect().top - 16) / screenH));
     stage.style.transform = 'scale(' + k + ')'; stage.parentElement.style.height = Math.ceil(screenH * k + stage.offsetTop) + 'px';
   };
   fitStage(); addEventListener('resize', fitStage);
+  // Fullscreen: a button under the screen and the F key (F11 keeps the browser's own).
+  const toggleFullscreen = () => { if (document.fullscreenElement) document.exitFullscreen?.(); else document.documentElement.requestFullscreen?.().catch(() => {}); };
+  const fullscreenButton = document.createElement('button');
+  fullscreenButton.type = 'button'; fullscreenButton.textContent = '⛶ Fullscreen (F)';
+  fullscreenButton.style.cssText = 'margin-top:8px;padding:6px 12px;border:1px solid #506176;background:#121d2b;color:#eef1f4;border-radius:6px;font:600 13px system-ui;cursor:pointer';
+  fullscreenButton.addEventListener('click', () => { toggleFullscreen(); fullscreenButton.blur(); });
+  stage.parentElement.append(fullscreenButton);
+  document.addEventListener('fullscreenchange', () => {
+    document.body.style.background = document.fullscreenElement ? '#000' : '';
+    for (const element of stage.parentElement.children) if (element !== stage) element.style.display = document.fullscreenElement ? 'none' : '';
+    fitStage();
+  });
+  addEventListener('keydown', event => { if ((event.key === 'f' || event.key === 'F') && !event.ctrlKey && !event.altKey && !event.metaKey && !/input|textarea/i.test(event.target?.tagName || '')) toggleFullscreen(); });
   const query = new URLSearchParams(location.search);
   if (query.has('map')) project.initialMapId = Number(query.get('map'));
   if (query.has('x') && query.has('y')) project.player = { ...(project.player || {}), mapId: project.initialMapId, x: Number(query.get('x')), y: Number(query.get('y')) };

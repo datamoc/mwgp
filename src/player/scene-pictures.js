@@ -1,5 +1,7 @@
 // Show, move, tint and rotate pictures, and read them back (Maniac picture info).
 // Methods of PlayerScene (installed by player-core.js with installMethods); `this` is the scene.
+import { PICTURE_BLEND_MODES, PICTURE_BLEND_MODES_RGSS } from './scene-rules.js';
+import { CHIPSET_COLS, chipsetCellFor, chipsetFillCellFor, chipsetFrameFor, chipsetTileQuads } from './chipset.js';
 
 export const pictureMethods = {
     // Pictures live in mwg's PictureLayer, addressed by name; the name is the RPG Maker picture id.
@@ -261,5 +263,122 @@ export const pictureMethods = {
       sprite.mwgpCanvas = canvas;
       sprite.setTone(null);
       sprite.pictureRotateSpeed = 0;
+    },
+
+    pictureBlendMode(value) {
+      const { isRgssAssets, is2k3 } = this.ctx;
+      // Game_Picture.blendMode is 0 normal / 1 additive / 2 multiply / 3 screen; XP, VX, Ace and
+      // 2000/2003 instead use the RGSS blend types 0 normal / 1 addition / 2 subtraction.
+      return ((isRgssAssets || is2k3 ? PICTURE_BLEND_MODES_RGSS : PICTURE_BLEND_MODES)[Number(value) || 0]) || 'normal';
+    },
+
+    pictureOptions(options) {
+      const { isRgssAssets, is2k3 } = this.ctx;
+      // MV/MZ stack by picture id; the RGSS engines keep the order pictures were shown in, so the
+      // zIndex is left undefined there (Picture.moveTo applies it only when it is set).
+      return isRgssAssets || is2k3 ? { ...options, zIndex: undefined } : options;
+    },
+
+    showPicture(picture) {
+      const { pictureTextures } = this.ctx;
+      const texture = pictureTextures.get(picture.name);
+      if (!texture) return;
+      // A fresh Show Picture resets every piece of state, including the tone and the rotation speed.
+      this.cancelPictureTween(picture.id);
+      const origin = picture.origin === 1 ? 0.5 : 0;
+      const sprite = this.pictures.show(String(picture.id), this.pictureOptions({
+        texture, x: picture.x, y: picture.y, originX: origin, originY: origin,
+        scaleX: picture.scaleX / 100, scaleY: picture.scaleY / 100,
+        alpha: picture.opacity / 255, rotation: 0,
+        blendMode: this.pictureBlendMode(picture.blendMode),
+        zIndex: Number(picture.id),
+      }));
+      sprite.setTone(null);
+      sprite.pictureRotateSpeed = 0;
+      sprite.mwgpCanvas = null;   // a Maniac Edit Picture starts again from the fresh art
+    },
+
+    // Maniac Edit Picture (Tile): draw map-chip tiles into a picture in the chipset's native 16px grid.
+    drawTilePicture(state, spec) {
+      const mwg = globalThis.mwg;
+      const { is2k3, map, chipsetAtlasCanvas, renderSheetEntries } = this.ctx;
+      const sprite = this.picture(Number(spec.id));
+      if (!sprite || !is2k3) { if (!is2k3) this.unsupportedCommand('drawTilePicture', spec); return; }
+      if (Number(spec.tilesetId || 0) !== Number(map.tilesetId || 0)) { this.unsupportedCommand('drawTilePicture.tilesetId', spec); return; }
+      if (spec.pattern !== -1 && spec.pattern !== 0) { console.warn('MWGP Edit Picture (Tile) uses chipset animation frame 0; ignoring pattern', spec.pattern); }
+      if (!sprite.mwgpCanvas) {
+        const resource = sprite.texture?.source?.resource;
+        const width = Math.round(sprite.texture?.width || resource?.width || 0), height = Math.round(sprite.texture?.height || resource?.height || 0);
+        if (!(width > 0 && height > 0)) return;
+        const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
+        if (resource) canvas.getContext('2d').drawImage(resource, 0, 0);
+        sprite.mwgpCanvas = canvas; sprite.texture = mwg.Texture2D.from(canvas);
+      }
+      const canvas = sprite.mwgpCanvas, ctx = canvas.getContext('2d'), width = Math.min(128, Math.max(0, Math.trunc(spec.width))), height = Math.min(128, Math.max(0, Math.trunc(spec.height)));
+      const x = Math.trunc(spec.x) * 16, y = Math.trunc(spec.y) * 16;
+      if (spec.wipe) ctx.clearRect(x, y, width * 16, height * 16);
+      const rawSource = chipsetAtlasCanvas ? null : (mwg.Texture2D.from(renderSheetEntries.find(entry => entry.slot === 5)?.url || '')?.source?.resource);
+      const chipIdForIndex = raw => {
+        const index = Math.max(0, Math.min(305, Math.trunc(Number(raw) || 0)));
+        const tile = spec.layer === 1 ? (index + 162 >= 306 ? 162 : index + 162) : Math.min(index, 161);
+        return tile < 2 ? tile * 1000 : tile < 3 ? 2000 : tile < 6 ? 3000 + (tile - 3) * 50 : tile < 18 ? 4000 + (tile - 6) * 50 : tile < 162 ? 5000 + tile - 18 : 10000 + tile - 162;
+      };
+      const drawChip = (chipId, dx, dy) => {
+        if (chipsetAtlasCanvas) {
+          const frame = chipsetFrameFor(chipId) - 1;
+          if (frame >= 0) ctx.drawImage(chipsetAtlasCanvas, (frame % CHIPSET_COLS) * 16, Math.floor(frame / CHIPSET_COLS) * 16, 16, 16, dx, dy, 16, 16);
+          return;
+        }
+        if (!rawSource) return;
+        const quads = chipsetTileQuads(chipId);
+        if (quads && !spec.disableAutoTile) { quads.forEach((q, i) => ctx.drawImage(rawSource, q.x, q.y, 8, 8, dx + (i % 2) * 8, dy + Math.floor(i / 2) * 8, 8, 8)); return; }
+        const cell = chipsetCellFor(chipId) || chipsetFillCellFor(chipId);
+        ctx.drawImage(rawSource, cell.x * 16, cell.y * 16, 16, 16, dx, dy, 16, 16);
+      };
+      for (let row = 0; row < height; row++) for (let column = 0; column < width; column++) {
+        const value = spec.tileMode === 'range' ? state.game.variable(String(Number(spec.tile || 0) + row * width + column)) : spec.tile;
+        drawChip(chipIdForIndex(value), x + column * 16, y + row * 16);
+      }
+      sprite.setTexture(mwg.Texture2D.from(canvas));
+      sprite.texture.source?.update?.();
+    },
+
+    drawOverlayFrame(anim, frame) {
+      const mwg = globalThis.mwg;
+      const { tileSize, animationSheets } = this.ctx;
+      if (anim.kind === 'balloon') {
+        const sprite = anim.container.children[0];
+        if (sprite) sprite.texture = anim.sheet.get(anim.base + Math.min(anim.frameCount - 1, frame));
+        return;
+      }
+      // Rebuild the frame's cells. A cell is
+      // [pattern, x, y, scale, rotation, mirror, opacity, blend]: pattern
+      // indexes the 192px grid, x/y are pixel offsets at MV's 48px grid scale.
+      // Rotation is editor degrees; mirror flips horizontally. Blend modes and
+      // dual-sheet pattern selection (animation2) are approximated away: cells
+      // always read the first available sheet.
+      while (anim.container.children.length) {
+        const child = anim.container.children[0];
+        anim.container.removeChild(child);
+        child.destroy();
+      }
+      const scale = tileSize / 48;
+      for (const cell of anim.frames[frame] || []) {
+        const [pattern, cx, cy, cscale, rotation, mirror, opacity] = cell;
+        // Patterns 0-99 read animation1's sheet, 100 and up animation2's (pattern - 100).
+        const second = Number(pattern) >= 100;
+        const sheet = animationSheets.get(second ? anim.animation.animation2Name : anim.animation.animation1Name);
+        if (!sheet) continue;
+        const sprite = new mwg.TintedSprite({ texture: sheet.get(Math.max(0, (pattern || 0) - (second ? 100 : 0))) });
+        sprite.anchor?.set(0.5);
+        sprite.width = 4 * tileSize * (Number(cscale ?? 100) / 100);
+        sprite.height = 4 * tileSize * (Number(cscale ?? 100) / 100);
+        sprite.x = Number(cx || 0) * scale;
+        sprite.y = Number(cy || 0) * scale;
+        sprite.rotation = Number(rotation || 0) * Math.PI / 180;
+        if (mirror) sprite.scale.x *= -1;
+        sprite.alpha = Math.max(0, Math.min(1, Number(opacity ?? 255) / 255));
+        anim.container.addChild(sprite);
+      }
     },
 };
