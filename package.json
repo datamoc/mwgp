@@ -75,8 +75,8 @@
     "test": "node tools/test-rgss-screen.mjs && node tools/test-player-functions.mjs && node tools/test-retro-audio.mjs && node tools/test-lcf.mjs && node tools/test-rm2k-image.mjs && node tools/test-smoke.mjs"
   },
   "dependencies": {
-    "@datamoc/mwg": "^0.53.1",
-    "@datamoc/mwg-retro-audio": "^0.7.0",
+    "@datamoc/mwg": "^0.54.1",
+    "@datamoc/mwg-retro-audio": "^0.7.1",
     "acorn": "^8.18.0",
     "acorn-walk": "^8.3.5",
     "nostalgist": "^0.20.2",
